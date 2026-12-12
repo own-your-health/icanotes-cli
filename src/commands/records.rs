@@ -53,7 +53,7 @@ fn export_cmd(ctx: &Ctx, args: &ExportArgs) -> Result<(), CliError> {
     let api = ctx.api(&config, minutes(args.who.max_wait))?;
     let plan = Plan {
         credential: &cred,
-        patient: grant.context(profile.as_str()),
+        patient: grant.context(&profile),
         organization: organization(&config.api_base()),
         since,
         today: pk_cli_core::dates::today(),

@@ -29,9 +29,7 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             output::emit(ctx.json(), "config", v, output::render);
         }
         ConfigCmd::Set { key, value } => {
-            let mut c = ctx.config_unchecked()?;
-            c.set(key, value)?;
-            ctx.save_config(&c)?;
+            ctx.update(|c| c.set(key, value))?;
             output::emit(
                 ctx.json(),
                 "config-set",
@@ -40,9 +38,7 @@ pub fn run(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             );
         }
         ConfigCmd::Unset { key } => {
-            let mut c = ctx.config_unchecked()?;
-            c.unset(key)?;
-            ctx.save_config(&c)?;
+            ctx.update(|c| c.unset(key))?;
             output::emit(
                 ctx.json(),
                 "config-unset",

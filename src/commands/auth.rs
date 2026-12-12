@@ -1,17 +1,21 @@
-//! `icanotes auth login|set-credential|status|logout`.
+//! `icanotes auth login|set-credential|status|logout|reset`.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
+use pk_cli_auth::profile::{browser_signin, store_signin};
+use pk_cli_auth::vault::{Held, KEY_UNUSABLE};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_browser::Confirm;
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::{output, CliError};
 use serde_json::{json, Value};
 
 use super::{minutes, Ctx, BIN};
 use crate::cli::{AuthCmd, LoginArgs, LogoutArgs, SetCredentialArgs, StatusArgs};
-use crate::config::{Grant, ORG_ID, PORTAL_HOST};
-use crate::credential::{self, KeyPair};
+use crate::config::{Grant, ProfileSettings, ORG_ID, PORTAL_HOST};
+use crate::credential::{lost_key, KeyPair};
 use crate::login::{Verdict, Verdicts, WindowRequest};
 
 pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
@@ -20,6 +24,7 @@ pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
         AuthCmd::SetCredential(args) => set_credential(ctx, args),
         AuthCmd::Status(args) => status(ctx, args),
         AuthCmd::Logout(args) => logout(ctx, args),
+        AuthCmd::Reset { force } => reset(ctx, *force),
     }
 }
 
@@ -54,6 +59,9 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
     }
     let config = ctx.config()?;
     let profile = ctx.profile(&config)?;
+    // Before the window: a key generated there that could not be stored would
+    // be shown once and lost.
+    ctx.keys.before_signin()?;
     let url = config.portal_url();
     let host = url::Url::parse(&url)
         .ok()
@@ -87,28 +95,32 @@ fn login(ctx: &Ctx, args: &LoginArgs) -> Result<(), CliError> {
         })
     };
     ctx.note(format!(
-        "Opening the patient portal for profile {profile}. Sign in, open My History, then FHIR API Access, and choose Generate New Credentials. icanotes reads the key off the page and closes the window."
+        "Opening the patient portal for profile {}. Sign in, open My History, then FHIR API Access, and choose Generate New Credentials. icanotes reads the key off the page and closes the window.",
+        profile.name()
     ));
-    let pair = (ctx.window)(&WindowRequest {
-        profile: &profile,
-        url: &url,
-        host: &host,
-        timeout: minutes(args.timeout),
-        confirm,
-    })?;
-    // The window hands over only a key the check accepted, so it has a
-    // patient id; ask once more only if the window was a stand-in.
-    let patient_id = match verdicts.accepted(&pair) {
-        Some(id) => id,
-        None => api.patient_id(&pair)?,
+    let capture = || {
+        let pair = (ctx.window)(&WindowRequest {
+            profile: &profile,
+            url: &url,
+            host: &host,
+            timeout: minutes(args.timeout),
+            confirm,
+        })?;
+        // The window hands over only a key the check accepted, so it has a
+        // patient id; ask once more only if the window was a stand-in.
+        let patient_id = match verdicts.accepted(&pair) {
+            Some(id) => id,
+            None => api.patient_id(&pair)?,
+        };
+        Ok((pair, patient_id))
     };
-    let grant = store(
-        ctx,
+    let grant = browser_signin(
+        &ctx.keys.lock,
+        || ctx.configured(),
         &profile,
-        args.label.clone(),
-        pair,
-        patient_id,
-        "browser",
+        capture,
+        |_, (pair, id)| store(ctx, &profile, args.label.clone(), pair, id, "browser"),
+        &ctx.forget_browser,
     )?;
     report_stored(ctx, &profile, &grant, true);
     Ok(())
@@ -123,8 +135,13 @@ fn set_credential(ctx: &Ctx, args: &SetCredentialArgs) -> Result<(), CliError> {
             ));
         }
     }
+    if args.source.stdin && args.source.from_env.is_some() {
+        return Err(CliError::Usage("pass one of --stdin and --from-env".into()));
+    }
     let config = ctx.config()?;
     let profile = ctx.profile(&config)?;
+    // Before the secret is read: what cannot be stored is not asked for.
+    ctx.keys.before_signin()?;
     let secret = args
         .source
         .read(Some("ICANotes API key and secret, as <key>:<secret>"))?;
@@ -144,51 +161,63 @@ fn set_credential(ctx: &Ctx, args: &SetCredentialArgs) -> Result<(), CliError> {
         }
         (id, true)
     };
-    let grant = store(ctx, &profile, args.label.clone(), pair, patient_id, "stdin")?;
+    let label = args.label.clone();
+    let grant = store_signin(
+        &ctx.keys.lock,
+        || ctx.configured(),
+        &profile,
+        |_| store(ctx, &profile, label, pair, patient_id, "stdin"),
+    )?;
     report_stored(ctx, &profile, &grant, verified);
     Ok(())
 }
 
-/// The key into the vault, then the grant into the config, so a grant the
-/// config lists always has its key.
+/// The grant into the config, then the key into the vault, with the lock held
+/// and the profile still configured. The grant goes first: it names the vault
+/// entry, so whatever is stored can be found and removed without the vault's
+/// key.
 fn store(
     ctx: &Ctx,
-    profile: &ProfileName,
+    profile: &StoredProfile,
     label: Option<String>,
     pair: KeyPair,
     patient_id: String,
     method: &str,
 ) -> Result<Grant, CliError> {
-    let config = ctx.config()?;
-    let mut settings = ctx.settings(&config, profile)?;
-    // A label stays the household's: one already given keeps it unless a
-    // new one is passed.
-    let label = label.or_else(|| {
-        settings
-            .grants
-            .iter()
-            .find(|g| g.id == patient_id && g.organization == ORG_ID)
-            .and_then(|g| g.label.clone())
-    });
     let stored_at = pk_cli_core::dates::fmt_rfc3339(crate::ratelimit::now());
-    let grant = Grant {
-        id: patient_id.clone(),
-        organization: ORG_ID.into(),
-        label,
-        stored_at: stored_at.clone(),
-        method: method.into(),
-    };
+    let grant = ctx.update(|config| {
+        let name = config.profiles.holder(profile)?;
+        let mut settings: ProfileSettings = config.profiles.settings(&name)?;
+        // A label stays the household's: one already given keeps it unless a
+        // new one is passed.
+        let label = label.or_else(|| {
+            settings
+                .grants
+                .iter()
+                .find(|g| g.id == patient_id && g.organization == ORG_ID)
+                .and_then(|g| g.label.clone())
+        });
+        let grant = Grant {
+            id: patient_id.clone(),
+            organization: ORG_ID.into(),
+            label,
+            stored_at: stored_at.clone(),
+            method: method.into(),
+        };
+        settings.upsert(grant.clone());
+        config.profiles.set_settings(&name, &settings)?;
+        Ok(grant)
+    })?;
     let cred = pair.into_credential(patient_id, stored_at);
-    credential::store(&ctx.vault, &grant.entry(profile.as_str()), &cred)?;
-    settings.upsert(grant.clone());
-    ctx.save_settings(profile, &settings)?;
+    ctx.keys.put(profile, &grant.entry(), &cred)?;
     Ok(grant)
 }
 
-fn report_stored(ctx: &Ctx, profile: &ProfileName, grant: &Grant, verified: bool) {
+fn report_stored(ctx: &Ctx, profile: &StoredProfile, grant: &Grant, verified: bool) {
     let mut v = AuthLogin::stored(verified).to_json();
-    v["profile"] = profile.as_str().into();
-    v["patient"] = serde_json::to_value(grant.context(profile.as_str())).unwrap_or_default();
+    v["profile"] = profile.name().as_str().into();
+    v["patient"] = serde_json::to_value(grant.context(profile)).unwrap_or_default();
+    let profile = profile.name();
     if ctx.json() {
         output::json(&v);
     } else {
@@ -211,6 +240,9 @@ fn report_stored(ctx: &Ctx, profile: &ProfileName, grant: &Grant, verified: bool
     }
 }
 
+/// What each listed patient's key is. A keychain that does not give the
+/// vault's key, or a vault key that is lost, is an error: it never reads as
+/// signed out. An entry that cannot be used says so in its patient's row.
 pub fn status_of(ctx: &Ctx, check: bool) -> Result<(AuthStatus, Value), CliError> {
     let config = ctx.config()?;
     let profile = ctx.profile(&config)?;
@@ -224,18 +256,22 @@ pub fn status_of(ctx: &Ctx, check: bool) -> Result<(AuthStatus, Value), CliError
     let mut any_stored = false;
     let mut any_works = false;
     for g in &settings.grants {
-        let mut row = serde_json::to_value(g.context(profile.as_str())).unwrap_or_default();
+        let mut row = serde_json::to_value(g.context(&profile)).unwrap_or_default();
         row["stored_at"] = g.stored_at.clone().into();
         row["method"] = g.method.clone().into();
         // The vault reads its key only when the entry exists, so a profile
         // with nothing stored raises no keychain prompt.
-        let cred = match credential::read(&ctx.vault, &g.entry(profile.as_str())) {
-            Ok(c) => c,
-            Err(e) => {
-                row["error"] = e.message().into();
-                None
-            }
+        let held = match ctx.keys.held(&profile, &g.entry())? {
+            Held::Nothing => Ok(None),
+            Held::Is(cred) => cred.usable().map(Some),
+            Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
+            Held::Lost(e) => Err(e),
         };
+        let cred = held.unwrap_or_else(|e| {
+            // With its remedy: which command gets past it.
+            row["error"] = e.to_string().into();
+            None
+        });
         row["credential_in_keychain"] = cred.is_some().into();
         any_stored |= cred.is_some();
         if let (Some(api), Some(cred)) = (&api, &cred) {
@@ -262,9 +298,9 @@ pub fn status_of(ctx: &Ctx, check: bool) -> Result<(AuthStatus, Value), CliError
     if check {
         status.session_valid = Some(any_works);
     }
-    status.browser_profile = pk_cli_browser::named_profile_exists(BIN, profile.as_str()).ok();
+    status.browser_profile = pk_cli_browser::named_profile_exists(BIN, profile.storage()).ok();
     let mut v = status.to_json();
-    v["profile"] = profile.as_str().into();
+    v["profile"] = profile.name().as_str().into();
     v["patients"] = Value::Array(rows);
     v["setup_doc"] = super::SETUP_DOC.into();
     Ok((status, v))
@@ -306,36 +342,57 @@ fn status(ctx: &Ctx, args: &StatusArgs) -> Result<(), CliError> {
 fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     let config = ctx.config()?;
     let profile = ctx.profile(&config)?;
-    let mut settings = ctx.settings(&config, &profile)?;
+    let settings = ctx.settings(&config, &profile)?;
+    let name = profile.name().as_str();
     let chosen: Vec<Grant> = match args.patient.as_deref() {
-        Some(_) => vec![settings
-            .pick(args.patient.as_deref(), profile.as_str())?
-            .clone()],
+        Some(_) => vec![settings.pick(args.patient.as_deref(), name)?.clone()],
         None => settings.grants.clone(),
     };
-    let mut removed = 0;
-    for g in &chosen {
-        if ctx.vault.delete(&g.entry(profile.as_str()))? {
-            removed += 1;
-        }
-        settings.remove(&g.organization, &g.id);
+    let entries: Vec<String> = chosen.iter().map(Grant::entry).collect();
+    // Runs again when another icanotes held the lock: then what that one
+    // stored goes too.
+    let removed = Cell::new(0);
+    if !chosen.is_empty() {
+        ctx.keys.lock.forget(|| {
+            removed.set(removed.get() + ctx.keys.delete(&profile, &entries)?);
+            ctx.update(|config| {
+                // Another removal may have taken the profile.
+                let Ok(name) = config.profiles.holder(&profile) else {
+                    return Ok(());
+                };
+                let mut settings: ProfileSettings = config.profiles.settings(&name)?;
+                for g in &chosen {
+                    settings.remove(&g.organization, &g.id);
+                }
+                config.profiles.set_settings(&name, &settings)
+            })
+        })?;
     }
-    ctx.save_settings(&profile, &settings)?;
+    let removed = removed.get();
     // With nothing left in the vault, its key item goes too, so icanotes
     // leaves nothing in the Keychain. No vault directory means no key was
     // ever made, and the Keychain is not touched.
     let mut cleared = false;
     let mut kept = 0;
-    if args.forget && ctx.vault.dir().exists() {
-        let left = ctx.vault.list()?;
-        kept = left.names.len() + left.unreadable.len();
-        if kept == 0 {
-            ctx.vault.clear()?;
-            cleared = true;
+    let vault = &ctx.keys.vault;
+    if args.forget && vault.dir().exists() {
+        let said = |e: CliError| {
+            lost_key(e).with_note(format_args!(
+                "{removed} stored key(s) of profile {name} were removed"
+            ))
+        };
+        cleared = ctx
+            .keys
+            .lock
+            .forget(|| vault.clear_if_empty())
+            .map_err(said)?;
+        if !cleared {
+            let left = vault.list().map_err(said)?;
+            kept = left.names.len() + left.unreadable.len();
         }
     }
     let v = json!({
-        "profile": profile.as_str(),
+        "profile": name,
         "patients_removed": chosen.len(),
         "keys_removed": removed,
         "vault_cleared": cleared,
@@ -344,7 +401,7 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     });
     output::emit(ctx.json(), "auth-logout", v, |_| {
         println!(
-            "Removed {removed} stored key(s) from profile {profile}. They stay valid at ICANotes until deleted on the portal's FHIR API Access page."
+            "Removed {removed} stored key(s) from profile {name}. They stay valid at ICANotes until deleted on the portal's FHIR API Access page."
         );
         if cleared {
             println!("The vault is empty, and its Keychain key is deleted.");
@@ -353,6 +410,54 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
                 "The vault still holds {kept} key(s) of other profiles, so its Keychain key stays."
             );
         }
+    });
+    Ok(())
+}
+
+/// What `auth reset` asks. One vault serves every `--config`, so it names
+/// how many keys no profile of this one has, when the vault can be
+/// listed without a keychain dialog; its key is often why one resets it.
+pub fn reset_question(ctx: &Ctx) -> String {
+    let quietly = LeftoversArgs {
+        no_dialog: true,
+        ..Default::default()
+    };
+    let others = ctx.configured().and_then(|profiles| {
+        let mut found = Leftovers::new(BIN, &profiles)?;
+        ctx.keys.leftovers(&quietly, &mut found)?;
+        Ok(found
+            .list()
+            .leftovers
+            .iter()
+            .map(|l| l.entries)
+            .sum::<usize>())
+    });
+    let others = match others {
+        Ok(0) | Err(_) => String::new(),
+        Ok(1) => ", 1 of them of no profile in this config".into(),
+        Ok(n) => format!(", {n} of them of no profile in this config"),
+    };
+    format!(
+        "Remove every API key in {BIN}'s vault{others}, and the vault's key? They stay valid at ICANotes. \
+         Every --config shares the vault, and each key is stored again after"
+    )
+}
+
+/// `auth reset`: every API key in the vault and the vault's key, whichever
+/// `--config` they are of. For a vault key that is lost, when no stored key
+/// reads; the profiles, the patients they list and the browser profiles stay.
+/// It asks on a terminal and needs `--force` otherwise (exit 6), decided before
+/// the vault is opened.
+fn reset(ctx: &Ctx, force: bool) -> Result<(), CliError> {
+    let what = "remove every --config's API keys and the vault's key";
+    pk_cli_core::confirm::require_confirmable(force, ctx.common.interactive(), what)?;
+    if !force {
+        pk_cli_core::confirm::confirm(force, &reset_question(ctx))?;
+    }
+    let removed = ctx.keys.clear()?;
+    let v = json!({ "keys_removed": removed });
+    output::emit(ctx.json(), "auth-reset", v, |_| {
+        println!("Removed {removed} stored key(s) and the vault's key. They stay valid at ICANotes until deleted on the portal's FHIR API Access page.");
     });
     Ok(())
 }

@@ -10,23 +10,25 @@ mod mock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pk_cli_auth::vault::{MemoryKeys, Vault};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use pk_cli_auth::vault::{KeyStore, MemoryKeys, Refusal, Vault};
 use pk_cli_browser::Confirm;
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::command::ProfilesWithoutAdopt;
+use pk_cli_config::profile::{ProfileName, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
-use pk_cli_core::CliError;
-use pk_cli_secrets::SecretSourceArgs;
+use pk_cli_core::{CliError, Reason};
+use pk_cli_secrets::{Secret, SecretSourceArgs};
 use pk_med_records::{Item, RecordsReader};
 use serde_json::Value;
 
 use icanotes::cli::{
     ApiArgs, AuthCmd, DocumentsCmd, DownloadArgs, ExportArgs, LoginArgs, LogoutArgs, PatientArgs,
-    ProfilesCmd, SetCredentialArgs, StatusArgs,
+    SetCredentialArgs, StatusArgs,
 };
 use icanotes::client::{Api, Fetch, Reqwest};
 use icanotes::commands::{self, Ctx};
-use icanotes::config::Config;
-use icanotes::credential::{self, KeyPair};
+use icanotes::config::{Config, ProfileSettings};
+use icanotes::credential::{KeyPair, Keys};
 use icanotes::export::{self, Plan};
 use icanotes::login::WindowRequest;
 use icanotes::ratelimit::RateLimiter;
@@ -46,15 +48,63 @@ fn tmp() -> PathBuf {
     dir
 }
 
+fn named(name: &str) -> ProfileName {
+    ProfileName::parse(name).unwrap()
+}
+
 fn adult1() -> ProfileName {
-    ProfileName::parse("adult1").unwrap()
+    named("adult1")
+}
+
+fn stored(ctx: &Ctx, name: &str) -> StoredProfile {
+    ctx.configured().unwrap().stored(&named(name)).unwrap()
+}
+
+fn settings(ctx: &Ctx, name: &str) -> ProfileSettings {
+    ctx.configured().unwrap().settings(&named(name)).unwrap()
+}
+
+/// `--from-env` with a variable of the test's own.
+fn set_credential(ctx: &Ctx, var: &str) -> Result<(), CliError> {
+    commands::auth::run(
+        ctx,
+        &AuthCmd::SetCredential(SetCredentialArgs {
+            source: SecretSourceArgs {
+                stdin: false,
+                from_env: Some(var.into()),
+            },
+            label: None,
+            no_verify: false,
+            patient_id: None,
+        }),
+    )
+}
+
+fn logout(ctx: &Ctx, forget: bool) -> Result<(), CliError> {
+    commands::auth::run(
+        ctx,
+        &AuthCmd::Logout(LogoutArgs {
+            patient: None,
+            forget,
+        }),
+    )
+}
+
+fn remove(ctx: &Ctx, name: &str) -> Result<(), CliError> {
+    commands::profiles::run(
+        ctx,
+        &ProfilesWithoutAdopt::Remove {
+            name: name.into(),
+            force: true,
+        },
+    )
 }
 
 /// The browser's part: the page shows `pair`, and the window hands it over
 /// once the check accepts it, as pk-cli-browser's capture does.
 fn window(pair: (&'static str, &'static str)) -> icanotes::login::Window {
     Box::new(move |req: &WindowRequest| {
-        assert_eq!(req.profile.as_str(), "adult1");
+        assert_eq!(req.profile.name().as_str(), "adult1");
         assert_eq!(req.host, "patientonlineportal.com");
         let shown = KeyPair::new(pair.0, pair.1)?;
         // The page shows it on every poll; the check asks ICANotes once.
@@ -72,7 +122,9 @@ fn window(pair: (&'static str, &'static str)) -> icanotes::login::Window {
 }
 
 fn ctx_with(dir: &Path, mock: &Mock, pair: (&'static str, &'static str)) -> Ctx {
-    let store = ConfigStore::new("icanotes").with_override(Some(dir.join("config.json")));
+    let store = ConfigStore::new("icanotes")
+        .with_override(Some(dir.join("config.json")))
+        .with_lock_dir(dir);
     let mut config: Config = store.load().unwrap();
     if config.profiles.list().profiles.is_empty() {
         config.set("api_base", &mock.api_base()).unwrap();
@@ -87,7 +139,7 @@ fn ctx_with(dir: &Path, mock: &Mock, pair: (&'static str, &'static str)) -> Ctx 
         },
         store,
         profile: Some("adult1".into()),
-        vault: Arc::new(Vault::new(MemoryKeys::new(), dir.join("vault"))),
+        keys: Keys::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault"))),
         fetch: Box::new(|| Ok(Box::new(Reqwest::new("icanotes", "0.0.0-test")?) as Box<dyn Fetch>)),
         window: window(pair),
         forget_browser: Box::new(|_| Ok(false)),
@@ -129,7 +181,7 @@ fn export_lines(
     let api = ctx.api(&config, commands::minutes(1)).unwrap();
     let plan = Plan {
         credential: &cred,
-        patient: grant.context(profile.as_str()),
+        patient: grant.context(&profile),
         organization: icanotes::config::organization(&config.api_base()),
         since: icanotes::commands::records::parse_since(since).unwrap(),
         today: pk_cli_core::dates::today(),
@@ -190,7 +242,9 @@ fn a_browser_login_stores_the_key_the_page_shows() {
     assert_eq!(g.id, PATIENT_ID);
     assert_eq!(g.label.as_deref(), Some("self"));
     assert_eq!(g.method, "browser");
-    let cred = credential::read(&ctx.vault, &g.entry("adult1"))
+    let cred = ctx
+        .keys
+        .get(&stored(&ctx, "adult1"), &g.entry())
         .unwrap()
         .unwrap();
     assert_eq!(cred.user_key, KEY);
@@ -232,7 +286,7 @@ fn a_key_icanotes_refuses_is_never_stored() {
         .settings::<icanotes::config::ProfileSettings>(&adult1())
         .unwrap();
     assert!(settings.grants.is_empty());
-    assert!(ctx.vault.names().unwrap().is_empty());
+    assert!(ctx.keys.vault.names().unwrap().is_empty());
     // The page kept showing it: asked once.
     assert_eq!(mock.seen().len(), 1);
 }
@@ -774,7 +828,7 @@ fn a_transport_error_names_no_url_or_key() {
     // Nothing listens on port 9 of 127.0.0.1.
     let mut config = ctx.config().unwrap();
     config.set("api_base", "http://127.0.0.1:9/API").unwrap();
-    ctx.save_config(&config).unwrap();
+    ctx.store.save(&config).unwrap();
     let (bytes, r) = export_bytes(&ctx, None);
     let e = r.unwrap_err();
     assert!(bytes.is_empty());
@@ -809,17 +863,10 @@ fn status_check_logout_and_profile_removal() {
     assert!(!text.contains(KEY) && !text.contains(SECRET));
 
     commands::auth::run(&ctx, &AuthCmd::Status(StatusArgs { check: false })).unwrap();
-    let keys_before = ctx.vault.names().unwrap().len();
+    let keys_before = ctx.keys.vault.names().unwrap().len();
     assert_eq!(keys_before, 1);
-    commands::auth::run(
-        &ctx,
-        &AuthCmd::Logout(LogoutArgs {
-            patient: None,
-            forget: true,
-        }),
-    )
-    .unwrap();
-    assert!(ctx.vault.names().unwrap().is_empty());
+    logout(&ctx, true).unwrap();
+    assert!(ctx.keys.vault.names().unwrap().is_empty());
     let (status, _) = commands::auth::status_of(&ctx, false).unwrap();
     assert!(!status.authenticated);
 
@@ -827,16 +874,9 @@ fn status_check_logout_and_profile_removal() {
     login(&ctx, None).unwrap_err(); // the key is revoked now
     let ctx2 = ctx_with(&dir, &mock, (OTHER_KEY, OTHER_SECRET));
     login(&ctx2, None).unwrap();
-    assert_eq!(ctx2.vault.names().unwrap().len(), 1);
-    commands::profiles::run(
-        &ctx2,
-        &ProfilesCmd::Remove {
-            name: "adult1".into(),
-            force: true,
-        },
-    )
-    .unwrap();
-    assert!(ctx2.vault.names().unwrap().is_empty());
+    assert_eq!(ctx2.keys.vault.names().unwrap().len(), 1);
+    remove(&ctx2, "adult1").unwrap();
+    assert!(ctx2.keys.vault.names().unwrap().is_empty());
     assert!(ctx2.config().unwrap().profiles.list().profiles.is_empty());
 }
 
@@ -869,4 +909,264 @@ fn export_needs_a_destination_and_a_known_patient() {
     .unwrap_err();
     assert_eq!(e.exit_code(), 3, "{e}");
     assert!(mock.seen().is_empty());
+}
+
+/// A context over the config, vault and key v0.1.3 wrote
+/// (`fixtures/written-by-v0.1.3.json`), with `keys` as the keychain.
+fn upgraded(dir: &Path, mock: &Mock, keys: &Arc<MemoryKeys>) -> Ctx {
+    let old: Value = serde_json::from_str(include_str!("fixtures/written-by-v0.1.3.json")).unwrap();
+    let mut config = old["config"].clone();
+    config["api_base"] = mock.api_base().into();
+    std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    std::fs::create_dir_all(dir.join("vault")).unwrap();
+    for (file, sealed) in old["vault"].as_object().unwrap() {
+        let bytes = STANDARD.decode(sealed.as_str().unwrap()).unwrap();
+        std::fs::write(dir.join("vault").join(file), bytes).unwrap();
+    }
+    let key = Secret::new(old["vault_key"].as_str().unwrap());
+    keys.set("vault-key", &key).unwrap();
+    let mut ctx = ctx(dir, mock);
+    ctx.keys = Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+    ctx
+}
+
+/// The vault's entry files with their bytes.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let all = std::fs::read_dir(dir.join("vault")).unwrap();
+    let mut all: Vec<_> = all.map(|f| f.unwrap().path()).collect();
+    all.retain(|f| f.extension().is_some_and(|e| e == "pkv"));
+    all.sort();
+    all.into_iter()
+        .map(|f| (f.clone(), std::fs::read(f).unwrap()))
+        .collect()
+}
+
+/// What v0.1.3 stored is read with no new sign-in and no new vault key. A
+/// rename moves nothing, and the config keeps the shape v0.1.3 reads until
+/// then.
+#[test]
+fn what_an_earlier_release_stored_works_without_a_new_sign_in() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(&dir, &mock, &keys);
+    let before = files(&dir);
+    assert_eq!(before.len(), 2);
+    let (status, v) = commands::auth::status_of(&ctx, true).unwrap();
+    assert!(status.authenticated);
+    assert_eq!(v["patients"][0]["label"], "self");
+    assert_eq!(v["patients"][0]["works"], true);
+    assert_eq!(v["patients"][0]["session"], "adult1/icanotes/100001");
+    let raw = || std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(!raw().contains("storage_name"), "{}", raw());
+
+    commands::profiles::run(
+        &ctx,
+        &ProfilesWithoutAdopt::Rename {
+            from: "adult1".into(),
+            to: "home".into(),
+        },
+    )
+    .unwrap();
+    ctx.profile = Some("home".into());
+    let (status, v) = commands::auth::status_of(&ctx, true).unwrap();
+    assert!(status.authenticated);
+    assert_eq!(v["profile"], "home");
+    assert_eq!(v["patients"][0]["session"], "adult1/icanotes/100001");
+    assert_eq!(files(&dir), before);
+    assert_eq!(keys.writes(), 1, "the key stays the one that was there");
+
+    // A profile added under the old name is another one, with no key.
+    commands::profiles::run(
+        &ctx,
+        &ProfilesWithoutAdopt::Add {
+            name: "adult1".into(),
+        },
+    )
+    .unwrap();
+    ctx.profile = Some("adult1".into());
+    let (status, _) = commands::auth::status_of(&ctx, false).unwrap();
+    assert!(!status.authenticated);
+}
+
+/// A keychain that does not give the vault's key has lost nothing. A new key
+/// and the removal of a leftover stop before the window opens or the secret is
+/// read, `auth status` and a read have the error, and nothing changes. `auth
+/// logout` and `profiles remove` read no vault key, and stop only where nothing
+/// can be deleted.
+#[test]
+fn a_keychain_that_does_not_give_the_key_stops_with_nothing_changed() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(&dir, &mock, &keys);
+    ctx.window = Box::new(|_| panic!("the window opened"));
+    let before = files(&dir);
+    let raw = || std::fs::read_to_string(dir.join("config.json")).unwrap();
+    let config = raw();
+    let left = pk_cli_config::profile::leftovers::Leftover {
+        storage_name: StorageName::parse("adult9").unwrap(),
+        entries: 1,
+        browser_profile: true,
+        files: 0,
+    };
+    let refusals = Refusal::ALL.map(Some).into_iter().chain([None]);
+    for (how, code) in refusals.zip([1, 3, 3, 5]) {
+        match how {
+            Some(how) => keys.refuse(how),
+            None => keys.cut_off(),
+        }
+        let expect = |what: &str, r: Result<(), CliError>| {
+            let e = r.err().unwrap_or_else(|| panic!("{what} went through"));
+            assert_eq!(e.exit_code(), code, "{what}: {e}");
+            if how.is_some() {
+                assert_eq!(e.reason(), Some(Reason::KeyNotRead), "{what}: {e}");
+            }
+        };
+        expect("login", login(&ctx, None));
+        // Reading the secret would be exit 2: the variable is not set.
+        expect(
+            "set-credential",
+            set_credential(&ctx, "ICANOTES_E2E_NOT_SET"),
+        );
+        expect("status", commands::auth::status_of(&ctx, false).map(drop));
+        let c = ctx.config().unwrap();
+        let grant = ctx.grant(&c, &stored(&ctx, "adult1"), &PatientArgs::default());
+        expect("a read", grant.map(drop));
+        ctx.forget_browser = Box::new(|_| panic!("the browser profile was touched"));
+        expect(
+            "a leftover",
+            commands::profiles::remove_leftover(&ctx, &left),
+        );
+        ctx.forget_browser = Box::new(|_| Ok(false));
+        assert_eq!(files(&dir), before);
+        assert_eq!(raw(), config);
+        if how.is_none() {
+            expect("logout", logout(&ctx, false));
+            expect("remove", remove(&ctx, "adult1"));
+            assert_eq!(files(&dir), before);
+            assert_eq!(raw(), config);
+        }
+    }
+    assert!(mock.seen().is_empty(), "{:?}", mock.seen());
+
+    keys.reconnect();
+    keys.refuse(Refusal::Denied);
+    let reads = keys.reads();
+    logout(&ctx, false).unwrap();
+    remove(&ctx, "adult2").unwrap();
+    assert!(files(&dir).is_empty());
+    assert!(settings(&ctx, "adult1").grants.is_empty());
+    assert_eq!(keys.reads(), reads, "a dialog");
+}
+
+/// A profile removed while its sign-in window was open: the key that came back
+/// is not stored, under its name or any other.
+#[test]
+fn a_key_of_a_profile_removed_meanwhile_is_not_stored() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let mut ctx = ctx(&dir, &mock);
+    let config = dir.join("config.json");
+    ctx.window = Box::new(move |req: &WindowRequest| {
+        let mut c: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        c["profiles"] = serde_json::json!({});
+        std::fs::write(&config, c.to_string()).unwrap();
+        let pair = KeyPair::new(KEY, SECRET)?;
+        assert!(matches!((req.confirm)(&pair), Confirm::Ready));
+        Ok(pair)
+    });
+    let e = login(&ctx, None).unwrap_err();
+    assert!(!e.to_string().contains(KEY), "{e}");
+    assert!(ctx.keys.vault.names().unwrap().is_empty());
+    assert!(ctx.configured().unwrap().is_empty());
+}
+
+/// With the vault's key lost, `auth status` says so and names `auth reset`,
+/// which takes every key of every config.
+#[test]
+fn a_lost_vault_key_is_named_and_reset() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(&dir, &mock, &keys);
+    let asked = commands::auth::reset_question(&ctx);
+    assert!(!asked.contains("of them"), "{asked}");
+    keys.forget();
+    let fresh = || Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+    ctx.keys = fresh();
+    let e = commands::auth::status_of(&ctx, false).err().unwrap();
+    assert!(e.remedy().unwrap().contains("icanotes auth reset"), "{e}");
+    let e = login(&ctx, None).unwrap_err();
+    assert!(e.remedy().unwrap().contains("icanotes auth reset"), "{e}");
+    let reset = |ctx: &Ctx, force| commands::auth::run(ctx, &AuthCmd::Reset { force });
+    assert_eq!(reset(&ctx, false).unwrap_err().exit_code(), 6);
+    assert_eq!(files(&dir).len(), 2);
+    reset(&ctx, true).unwrap();
+    assert!(files(&dir).is_empty());
+    ctx.keys = fresh();
+    login(&ctx, None).unwrap();
+    assert!(
+        commands::auth::status_of(&ctx, false)
+            .unwrap()
+            .0
+            .authenticated
+    );
+}
+
+/// A pair that does not parse is refused without being quoted, and nothing is
+/// stored or sent.
+#[test]
+fn a_malformed_pair_is_refused_without_echoing_it() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let ctx = ctx(&dir, &mock);
+    let var = "ICANOTES_E2E_MALFORMED";
+    for input in [
+        "has space:secret-value-1",
+        "only-one-part-secret-value-1",
+        ":secret-value-1",
+    ] {
+        std::env::set_var(var, input);
+        let e = set_credential(&ctx, var).unwrap_err();
+        assert_eq!(e.exit_code(), 2);
+        assert!(
+            !format!("{e} {:?}", e.remedy()).contains("secret-value-1"),
+            "{e}"
+        );
+    }
+    std::env::remove_var(var);
+    assert!(ctx.keys.vault.names().unwrap().is_empty());
+    assert!(mock.seen().is_empty());
+}
+
+/// A stored key that does not read is in its patient's row of `auth status`,
+/// with the command that removes it and nothing of what it holds; the other
+/// profile's is not touched by it.
+#[test]
+fn a_damaged_key_is_named_in_its_row() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(&dir, &mock, &keys);
+    let entry = "adult1/icanotes/100001";
+    ctx.keys
+        .vault
+        .put(entry, &Secret::new("not-a-key"))
+        .unwrap();
+    let (status, v) = commands::auth::status_of(&ctx, false).unwrap();
+    assert!(!status.authenticated);
+    let error = v["patients"][0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("icanotes auth logout --profile adult1"),
+        "{error}"
+    );
+    assert!(!v.to_string().contains("not-a-key"), "{v}");
+    ctx.profile = Some("adult2".into());
+    assert!(
+        commands::auth::status_of(&ctx, false)
+            .unwrap()
+            .0
+            .authenticated
+    );
 }

@@ -1,100 +1,102 @@
-//! `icanotes profiles list|add|remove`: the logins icanotes keeps, one per
-//! patient-portal account. Names are the household's own (`adult1`) and live
-//! in the config only.
+//! `icanotes profiles`: the logins icanotes keeps, one per patient-portal
+//! account. The commands are cli-common's; this is what icanotes keeps for a
+//! profile beside its config entry: the API keys of its patients in the vault
+//! and its browser profile, under its storage name.
 
-use pk_cli_config::profile::{self, ProfileName};
-use pk_cli_core::{confirm, output, CliError};
-use serde_json::{json, Value};
+use pk_cli_auth::profile::remove_with_browser;
+use pk_cli_config::profile::command::{
+    run_without_adopt, update_in, Change, DropEntry, ProfileHost, ProfilesWithoutAdopt,
+};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{Profiles, StoredProfile};
+use pk_cli_core::CliError;
 
-use super::{Ctx, BIN, PROFILE_ENV};
-use crate::cli::ProfilesCmd;
-use crate::config::ProfileSettings;
+use super::{Ctx, BIN};
+use crate::config::{Config, ProfileSettings};
 
-pub fn run(ctx: &Ctx, cmd: &ProfilesCmd) -> Result<(), CliError> {
-    match cmd {
-        ProfilesCmd::List => list(ctx),
-        ProfilesCmd::Add { name } => add(ctx, name),
-        ProfilesCmd::Remove { name, force } => remove(ctx, name, *force),
+pub fn run(ctx: &Ctx, cmd: &ProfilesWithoutAdopt) -> Result<(), CliError> {
+    run_without_adopt(cmd, &Host(ctx), &ctx.common)
+}
+
+struct Host<'a>(&'a Ctx);
+
+impl ProfileHost for Host<'_> {
+    type Help = crate::cli::Help;
+    fn bin(&self) -> &str {
+        BIN
+    }
+    fn load(&self) -> Result<Profiles, CliError> {
+        self.0.configured()
+    }
+    fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
+        self.update(&mut |now| {
+            *now = profiles.clone();
+            Ok(())
+        })
+    }
+    fn update(&self, change: Change<'_>) -> Result<(), CliError> {
+        update_in(&self.0.store, |c: &mut Config| &mut c.profiles, change)
+    }
+    /// Refused while Chrome is open on the browser profile or the keychain is
+    /// out of reach, with everything in place.
+    fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+        let ctx = self.0;
+        let check = || ctx.keys.vault.reachable();
+        let delete = || delete_keys(ctx, gone);
+        let removed = remove_with_browser(
+            &ctx.keys.lock,
+            gone,
+            check,
+            &ctx.forget_browser,
+            delete,
+            drop_entry,
+        )?;
+        if removed {
+            ctx.note("The API key stays valid at ICANotes until it is deleted on the portal's FHIR API Access page.");
+        }
+        Ok(())
+    }
+    fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        self.0.keys.leftovers(args, found)?;
+        if super::keychain_override().is_none() {
+            for storage in pk_cli_browser::named_profiles(BIN)? {
+                found.browser_profile(storage);
+            }
+        }
+        Ok(())
+    }
+    fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        remove_leftover(self.0, left)
     }
 }
 
-fn list(ctx: &Ctx) -> Result<(), CliError> {
-    let list = ctx.config()?.profiles.list();
-    if ctx.json() {
-        output::json(&serde_json::to_value(&list).expect("profile-list/v1 serializes"));
-    } else if list.profiles.is_empty() {
-        println!("No profile is configured (`{BIN} profiles add <NAME>`).");
-    } else {
-        for p in &list.profiles {
-            println!("{}", p.name);
+/// The steps that can refuse come first, with everything then left in place:
+/// the keychain, then the browser profile (a Chrome open on it).
+pub fn remove_leftover(ctx: &Ctx, left: &Leftover) -> Result<(), CliError> {
+    if left.entries > 0 {
+        ctx.keys.read_key()?;
+    }
+    (ctx.forget_browser)(&left.storage_name)?;
+    ctx.keys.remove_leftover(left)
+}
+
+/// Delete the API keys of every patient the profile lists, by name, which needs
+/// no vault key. Settings that do not read name none: then what is under the
+/// storage name is found by listing the vault, which does.
+fn delete_keys(ctx: &Ctx, gone: &StoredProfile) -> Result<bool, CliError> {
+    let profiles = ctx.configured()?;
+    let Ok(name) = profiles.holder(gone) else {
+        // Another removal took the profile, and its keys with it.
+        return Ok(false);
+    };
+    match profiles.settings::<ProfileSettings>(&name) {
+        Ok(s) => {
+            let entries: Vec<String> = s.grants.iter().map(|g| g.entry()).collect();
+            Ok(ctx.keys.delete(gone, &entries)? > 0)
+        }
+        Err(_) => {
+            let removed = ctx.keys.vault.remove_profile(gone.storage());
+            removed.map(|_| true).map_err(crate::credential::lost_key)
         }
     }
-    Ok(())
-}
-
-fn add(ctx: &Ctx, name: &str) -> Result<(), CliError> {
-    let name = ProfileName::parse(name)?;
-    let mut config = ctx.config()?;
-    let added = config.profiles.add(name.clone());
-    if added {
-        ctx.save_config(&config)?;
-    }
-    let done = json!({ "profile": name.as_str(), "added": added });
-    output::emit(ctx.json(), "profile-add", done, |_| {
-        if added {
-            println!("Added profile {name}. Store its key with `{BIN} auth login --browser --profile {name}`.");
-        } else {
-            println!("Profile {name} is already configured.");
-        }
-    });
-    Ok(())
-}
-
-fn remove(ctx: &Ctx, name: &str, force: bool) -> Result<(), CliError> {
-    let done = removed(ctx, name, force)?;
-    output::emit(ctx.json(), "profile-remove", done.clone(), |_| {
-        println!(
-            "Removed profile {} and its {} stored key(s). They stay valid at ICANotes until deleted on the portal's FHIR API Access page.",
-            done["profile"].as_str().unwrap_or_default(),
-            done["keys_removed"]
-        )
-    });
-    Ok(())
-}
-
-/// Its keys, its kept browser profile, then its config, after asking. The
-/// config goes last, so a step that fails leaves the profile listed and
-/// running the command again finishes it.
-fn removed(ctx: &Ctx, name: &str, force: bool) -> Result<Value, CliError> {
-    let config = ctx.config()?;
-    // An unknown name is the same usage error `--profile` gives.
-    let name = profile::resolve_from(Some(name), None, PROFILE_ENV, &config.profiles, BIN)?;
-    confirm::gate(
-        &ctx.common,
-        force,
-        &format!("Remove profile {name}, its stored keys and its browser profile?"),
-    )?;
-    let again = format!("run `{BIN} profiles remove {name} --force` again to finish");
-    let prefix = format!("{}/", name.as_str());
-    let mut keys = 0;
-    for entry in ctx
-        .vault
-        .names()
-        .map_err(|e| e.with_remedy(again.clone()))?
-    {
-        if entry.starts_with(&prefix) && ctx.vault.delete(&entry)? {
-            keys += 1;
-        }
-    }
-    let browser = (ctx.forget_browser)(&name).map_err(|e| e.with_remedy(again))?;
-    let mut config = ctx.config()?;
-    let settings: ProfileSettings = config.profiles.settings(&name).unwrap_or_default();
-    config.profiles.remove(&name);
-    ctx.save_config(&config)?;
-    Ok(json!({
-        "profile": name.as_str(),
-        "patients_removed": settings.grants.len(),
-        "keys_removed": keys,
-        "browser_profile_removed": browser,
-    }))
 }

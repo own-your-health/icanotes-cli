@@ -16,7 +16,7 @@ and the `pk-med-*` crates from
 | `src/cli.rs` | the clap tree |
 | `src/commands/*.rs` | one module per command group; `Ctx` in `mod.rs`: the config, `--profile`, the vault (or the test service's), the transport, the browser window, `rate.json` |
 | `src/config.rs` | the config (`api_base`, `portal_url`), the profiles and each one's grants (`ProfileSettings`, `Grant`), the organization, which hosts are allowed (checked on every load) |
-| `src/credential.rs` | the key and secret: parsing `<key>:<secret>`, the vault entry `<profile>/icanotes/<patient id>` |
+| `src/credential.rs` | the key and secret: parsing `<key>:<secret>`, the vault entry `<storage name>/icanotes/<patient id>`; `Keys`: every read, write and removal of one, under the lock |
 | `src/client.rs` | the patient API: requests, statuses, parsing answers; `Fetch` is the transport seam |
 | `src/redact.rs` | removing the key and secret from text, bytes and errors: in place where written or percent-encoded, and any token that decodes to one (JSON escapes, HTML references, mixed or double encoding) |
 | `src/ratelimit.rs` | ICANotes' window of 10 and the 15-minute block after a 429, kept between runs and shared by runs at once (`rate.json` under `rate.lock`) |
@@ -48,9 +48,13 @@ These are behavioral-health records: the most sensitive a household has.
 
 - Profiles: one per patient-portal account, in the config only. Every
   command that uses a key (`auth`, `patients`, `records`, `documents`, `api`)
-  needs `--profile <NAME>` or `ICANOTES_PROFILE`; there is no default, and a
-  lone profile is never picked (exit 2, listing them). Every other command
-  refuses `--profile`.
+  needs `--profile <NAME>` (cli-common DESIGN.md §2.5, medical-common
+  DESIGN.md §1.1); there is no default, and a lone profile is never picked
+  (exit 2, listing them). `auth reset` and every other command refuse
+  `--profile`. What is kept for a profile is under its storage name
+  (`StoredProfile::storage`), never its name.
+- A grant goes into the config before its key goes into the vault, so a
+  removal finds every entry by name and needs no vault key.
 - The key and secret travel **in the query string**. Never log a request URL
   or put one in an error; `Reqwest` strips URLs from transport errors, and
   every error from a request passes through the pair's `Redactor`. `api`
@@ -60,7 +64,7 @@ These are behavioral-health records: the most sensitive a household has.
   service `piekstra.icanotes`. A newly built binary asks macOS once. Install
   and upgrade only when the owner is present.
 - `auth login --browser` opens Chrome in the profile's own browser profile
-  (`browser-profile-<profile>`) through `pk_cli_browser::capture`. icanotes
+  (`browser-profile-<storage name>`) through `pk_cli_browser::capture`. icanotes
   never touches the sign-in form. A session working for the owner may fill
   it from 1Password over stdin (`op read … | browser.mjs fill --stdin`), on
   the debug port in that profile's `DevToolsActivePort`; it checks the fields
@@ -88,8 +92,8 @@ These are behavioral-health records: the most sensitive a household has.
 
 - `--json` on every command, one schema-tagged document on stdout, except
   `records export --ndjson`, whose stream is the output.
-- Arguments, and secrets from `--stdin` or `--from-env`, are checked before
-  the Keychain or the network.
+- Arguments are checked before the Keychain, and the Keychain before a secret
+  is read or a window opens: what could not be stored is not asked for.
 - Read-only: icanotes never writes to ICANotes; `api` takes GET only.
 - `api_base` is https on `icanotes.com` or a host under it, or a loopback
   test server; `portal_url` must be https. Both are checked when the config
@@ -105,8 +109,7 @@ These are behavioral-health records: the most sensitive a household has.
 `make verify` (fmt, clippy, tests, smoke), offline:
 
 - `tests/cli_surface.rs`: help, exit codes, JSON errors, `info`,
-  completions, `orgs`, `config`, `profiles`, `--profile` required and
-  refused, a profile with nothing stored, malformed pairs never echoed, a
+  completions, `orgs`, `config`, a profile with nothing stored, a
   hand-edited `api_base` refused, the setup doc named by `info`, `auth
   status` and the missing-key error, and `info` with a config that does not
   read.
@@ -119,6 +122,10 @@ These are behavioral-health records: the most sensitive a household has.
   of 10, a window longer than `--max-wait`, documents download, `api`
   redaction (encoded and JSON-escaped echoes), a transport error naming no
   URL, status, logout and profile removal.
+  Also what v0.1.3 stored (`fixtures/written-by-v0.1.3.json`), a keychain
+  that does not give the key, a profile removed during its sign-in, and a lost
+  vault key.
+- `tests/profile_required.rs`: medical-common's tests of the command table.
 - `tests/fixture_shapes.rs`: the fixtures read as the client reads them, keep
   the shapes the export handles, and carry only dummy identities.
 - `tests/no_personal_data.rs`: personal-data shapes in tracked files.

@@ -20,13 +20,14 @@ fn list(ctx: &Ctx) -> Result<(), CliError> {
     let items: Vec<_> = settings
         .grants
         .iter()
-        .map(|g| g.context(profile.as_str()))
+        .map(|g| g.context(&profile))
         .collect();
     if ctx.json() {
         output::json(
             &serde_json::to_value(patient_list(items)).expect("patient-list/v1 serializes"),
         );
     } else if items.is_empty() {
+        let profile = profile.name();
         println!(
             "Profile {profile} holds no key (`{BIN} auth login --browser --profile {profile}`)."
         );

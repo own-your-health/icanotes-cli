@@ -1,0 +1,32 @@
+{
+  "config": {
+    "profiles": {
+      "adult1": {
+        "grants": [
+          {
+            "id": "100001",
+            "organization": "icanotes",
+            "label": "self",
+            "stored_at": "2020-01-02T03:04:05Z",
+            "method": "stdin"
+          }
+        ]
+      },
+      "adult2": {
+        "grants": [
+          {
+            "id": "100001",
+            "organization": "icanotes",
+            "stored_at": "2020-01-02T03:04:05Z",
+            "method": "stdin"
+          }
+        ]
+      }
+    }
+  },
+  "vault": {
+    "ea6c83fdcc30d204dbb9013104b8cb84a98dd12e7bff4e56cbaef71b94d3a0ab.pkv": "UEtWMW+nJ+My3BWKG1CQok+U8hYNrVUkLG/x+mqAqCtmlMj3GAs+i1kfDLneBGDCXCADXx5kaN0OcXm4ugTV2mwto7Nuf8Lsy3swS2IW2kqnr//lY0zyQN6LXrO7pRmhbqDhOnPvTgVxBzpviQ9liAmeepbLU6Q6/AJnnt64b0wjZBDvlfbq7+kUxN8IYj00kZdxHzVd59H25kp9+guoIKVaNcQbD7zC+9DFfbJ4g9/rFZPT51oksHth378s0MEq/AXdKIueH2NNYbJlVHa3yVqf/TpMZlyM5Wer290ZvLw5D89spDC+Ik8ThCt5BV2Y57Zwz0Io",
+    "ba8e24b0dcaf9192d9bae3db836937a91a8790935f728565d0273ec8d8e84548.pkv": "UEtWMbhvalZQBnYorgMott9VmdtSwgTVhv8SY4holdJt+liCFXSLv7M5cFfuAquSwNFU7ItPI8vd//8zXaPptsEoemRj5R4FFLcrCectjeDFJMtCS1BGpnz2py02cSWaOkNTu6PYfepLcnbDpcTJArKoFVkAcPI0eiaTjQU6NqQuakvwoA1q2WIrDaDVSrjarSDBW6CpJBxjX3Gfv4Op1DBK7RGc1eOBcr3qY13MVNWlG06wlINdqeWMCundpEMEFk4WTn861mq8uvQvp0Yl8xSno1ro59jdXKWrZ+XU0DhbHmCQHsQPLYxHrFoG7nfsMWc5YDZQ"
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}"
+}

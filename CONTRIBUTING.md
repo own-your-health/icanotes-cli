@@ -11,21 +11,21 @@
 
   ```sh
   make install && make mock     # in another terminal
-  export ICANOTES_KEYCHAIN_SERVICE=piekstra.icanotes.dogfood ICANOTES_PROFILE=dogfood
+  export ICANOTES_KEYCHAIN_SERVICE=piekstra.icanotes.dogfood
   icanotes config set api_base <the printed API base>
   icanotes profiles add dogfood
-  printf '%s' '<the printed pair>' | icanotes auth set-credential --stdin
-  icanotes records export -o /tmp/icanotes-mock
-  icanotes documents download --all -o /tmp/icanotes-mock/docs
-  icanotes api GET 'Goal?req_type=Complete'
-  icanotes auth logout --forget && icanotes profiles remove dogfood --force
+  printf '%s' '<the printed pair>' | icanotes auth set-credential --stdin --profile dogfood
+  icanotes records export -o /tmp/icanotes-mock --profile dogfood
+  icanotes documents download --all -o /tmp/icanotes-mock/docs --profile dogfood
+  icanotes api GET 'Goal?req_type=Complete' --profile dogfood
+  icanotes auth logout --forget --profile dogfood && icanotes profiles remove dogfood --force
   icanotes config unset api_base
   ```
 
   `cargo run --example mock_icanotes -- --limit 10 --reset 30` serves
   ICANotes' window of 10 with a 30-second reset, and `--fault Goal=500` makes
   one endpoint fail. With `ICANOTES_KEYCHAIN_SERVICE` set, the vault lives
-  beside the config (`vault.<service>/`), and `auth logout --forget` deletes
+  beside the config (`vault/<service>/`), and `auth logout --forget` deletes
   its key item once nothing is left in it.
 
 - A change to `KEY_EXPRESSION` in `src/login.rs` (the script that reads the

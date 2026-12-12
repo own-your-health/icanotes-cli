@@ -49,8 +49,7 @@ From source: `make install` (Rust 1.89 or later).
 ## Quick start
 
 A profile is one portal login; name it for the person (`me` below). Every
-command that uses a key needs `--profile <NAME>` (or `ICANOTES_PROFILE`);
-there is no default.
+command that uses a key needs `--profile <NAME>`; there is no default.
 
 ```sh
 icanotes profiles add me
@@ -116,11 +115,12 @@ window.
 | Command | Does |
 |---|---|
 | `orgs list\|search` | the one organization, ICANotes' patient API (`org-list/v1`) |
-| `profiles list\|add\|remove` | the logins (`profile-list/v1`) |
+| `profiles list\|add\|rename\|remove\|leftovers` | the logins, and what is kept that no profile has (`profile-list/v1`, `profile-change/v1`, `profile-leftovers/v1`, `profile-leftover-removed/v1`) |
 | `auth login --browser` | generate-and-store from the portal |
 | `auth set-credential` | store a `<key>:<secret>` from stdin, `--from-env` or a prompt |
 | `auth status [--check]` | what is stored, and with `--check` whether ICANotes accepts it (`auth-status/v1`) |
-| `auth logout` | forget the stored keys |
+| `auth logout` | forget the profile's stored keys |
+| `auth reset` | forget every stored key, of every `--config`, and the vault's own key (`auth-reset/v1`) |
 | `patients list` | the patients a profile holds keys for (`patient-list/v1`) |
 | `records export` | everything, as `records-stream/v1` (`--ndjson` to stdout) |
 | `documents list\|download` | the C-CDA documents (`documents/v1`) |
@@ -130,7 +130,60 @@ window.
 
 Every command takes `--json` (one schema-tagged document on stdout), except
 `records export --ndjson`, whose stream is the output. Exit codes: 0 ok, 2
-usage, 3 auth, 4 not found, 5 upstream, 6 confirmation required.
+usage, 3 auth, 4 not found, 5 upstream, 6 confirmation required. What the
+keychain and the lock give:
+
+| Exit code | When |
+| --- | --- |
+| 1 | From the keychain: the vault's key is lost (`icanotes auth reset`), what is stored does not read (`icanotes auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 3 | ICANotes refused the API key, or none is stored. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 5 | ICANotes did not answer or refused for now; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another icanotes held the lock on the stored keys for too long. After that last one `auth logout` has deleted the keys: run it again to finish |
+
+## Where a profile's data is
+
+What icanotes keeps for a profile is under the profile's storage name: its
+patients' API keys in the vault (`<storage name>/icanotes/<patient id>`) and
+its Chrome profile (`browser-profile-<storage name>`).
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a profile removed and
+added again, or a config made anew, starts with no API key.
+
+`profiles leftovers` lists what is kept that no profile in this config has, and
+`--remove <STORAGE_NAME>` deletes one after asking. Another `--config` of yours
+may still use a listed one.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+## Upgrading
+
+### To v0.2.0
+
+Nothing to do for stored API keys: the profiles you have keep their names,
+stored API keys, browser profiles and settings. Scripts change where they relied on one of these:
+
+- `ICANOTES_PROFILE` is not read. Pass `--profile`.
+- `profiles add` and `profiles remove` print `profile-change/v1`.
+- `profiles add` of a configured profile is exit 2 (it was 0). A setup step
+  that may run twice checks `profiles list --json` first.
+- A keychain that is out of reach (the process outlived its login session, or
+  runs with another HOME) is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+- `profiles remove` no longer prints how many keys went. It says on stderr that
+  the API key stays valid at ICANotes.
+- `auth set-credential` asks the keychain before it reads the secret.
+- `auth status` is an error, not `"authenticated": false`, when the keychain
+  does not give the vault's key.
+
+Going back to v0.1.3 works until a profile is added or renamed. After that
+v0.1.3 refuses the config (exit 1, "was written by a newer version") and
+changes nothing. Before going back, remove each profile added since and rename
+each renamed one back, with this release. A profile removed for this is added
+and its API key stored again there.
 
 ## Build
 
