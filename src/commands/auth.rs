@@ -1,6 +1,7 @@
 //! `icanotes auth login|set-credential|status|logout|reset`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pk_cli_auth::profile::{browser_signin, store_signin};
@@ -9,7 +10,7 @@ use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_browser::Confirm;
 use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
 use pk_cli_config::profile::StoredProfile;
-use pk_cli_core::{output, CliError};
+use pk_cli_core::{output, CliError, Reason};
 use serde_json::{json, Value};
 
 use super::{minutes, Ctx, BIN};
@@ -175,7 +176,7 @@ fn set_credential(ctx: &Ctx, args: &SetCredentialArgs) -> Result<(), CliError> {
 /// The grant into the config, then the key into the vault, with the lock held
 /// and the profile still configured. The grant goes first: it names the vault
 /// entry, so whatever is stored can be found and removed without the vault's
-/// key.
+/// key. When the key cannot be stored the grant is put back as it was.
 fn store(
     ctx: &Ctx,
     profile: &StoredProfile,
@@ -185,18 +186,14 @@ fn store(
     method: &str,
 ) -> Result<Grant, CliError> {
     let stored_at = pk_cli_core::dates::fmt_rfc3339(crate::ratelimit::now());
-    let grant = ctx.update(|config| {
+    let same = |g: &Grant| g.id == patient_id && g.organization == ORG_ID;
+    let (grant, before) = ctx.update(|config| {
         let name = config.profiles.holder(profile)?;
         let mut settings: ProfileSettings = config.profiles.settings(&name)?;
         // A label stays the household's: one already given keeps it unless a
         // new one is passed.
-        let label = label.or_else(|| {
-            settings
-                .grants
-                .iter()
-                .find(|g| g.id == patient_id && g.organization == ORG_ID)
-                .and_then(|g| g.label.clone())
-        });
+        let before = settings.grants.iter().find(|g| same(g)).cloned();
+        let label = label.or_else(|| before.as_ref().and_then(|g| g.label.clone()));
         let grant = Grant {
             id: patient_id.clone(),
             organization: ORG_ID.into(),
@@ -206,11 +203,27 @@ fn store(
         };
         settings.upsert(grant.clone());
         config.profiles.set_settings(&name, &settings)?;
-        Ok(grant)
+        Ok((grant, before))
     })?;
-    let cred = pair.into_credential(patient_id, stored_at);
-    ctx.keys.put(profile, &grant.entry(), &cred)?;
-    Ok(grant)
+    let cred = pair.into_credential(patient_id.clone(), stored_at);
+    let Err(failed) = ctx.keys.put(profile, &grant.entry(), &cred) else {
+        return Ok(grant);
+    };
+    let back = ctx.update(|config| {
+        let name = config.profiles.holder(profile)?;
+        let mut settings: ProfileSettings = config.profiles.settings(&name)?;
+        settings.remove(&grant.organization, &grant.id);
+        if let Some(before) = before {
+            settings.upsert(before);
+        }
+        config.profiles.set_settings(&name, &settings)
+    });
+    Err(match back {
+        Ok(()) => failed,
+        Err(e) => failed.with_note(format_args!(
+            "the profile lists the patient without a key, and that could not be put back: {e}"
+        )),
+    })
 }
 
 fn report_stored(ctx: &Ctx, profile: &StoredProfile, grant: &Grant, verified: bool) {
@@ -261,11 +274,14 @@ pub fn status_of(ctx: &Ctx, check: bool) -> Result<(AuthStatus, Value), CliError
         row["method"] = g.method.clone().into();
         // The vault reads its key only when the entry exists, so a profile
         // with nothing stored raises no keychain prompt.
-        let held = match ctx.keys.held(&profile, &g.entry())? {
-            Held::Nothing => Ok(None),
-            Held::Is(cred) => cred.usable().map(Some),
-            Held::Lost(e) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
-            Held::Lost(e) => Err(e),
+        let held = match ctx.keys.held(&profile, &g.entry()) {
+            Ok(Held::Nothing) => Ok(None),
+            Ok(Held::Is(cred)) => Ok(Some(cred)),
+            Ok(Held::Lost(e)) if e.reason() == Some(KEY_UNUSABLE) => return Err(e),
+            Ok(Held::Lost(e)) => Err(e),
+            // One a newer release stored.
+            Err(e) if e.reason() == Some(Reason::CredentialUnreadable) => Err(e),
+            Err(e) => return Err(e),
         };
         let cred = held.unwrap_or_else(|e| {
             // With its remedy: which command gets past it.
@@ -344,29 +360,44 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     let profile = ctx.profile(&config)?;
     let settings = ctx.settings(&config, &profile)?;
     let name = profile.name().as_str();
-    let chosen: Vec<Grant> = match args.patient.as_deref() {
-        Some(_) => vec![settings.pick(args.patient.as_deref(), name)?.clone()],
-        None => settings.grants.clone(),
+    // Which patient is decided here; what there is to remove, under the lock.
+    let only = match args.patient.as_deref() {
+        Some(_) => Some(settings.pick(args.patient.as_deref(), name)?.entry()),
+        None => None,
     };
-    let entries: Vec<String> = chosen.iter().map(Grant::entry).collect();
+    // The lock makes the directory it is in. Without one nothing was ever stored,
+    // and no icanotes is storing now.
+    let had_vault = ctx.keys.vault.dir().exists();
     // Runs again when another icanotes held the lock: then what that one
     // stored goes too.
-    let removed = Cell::new(0);
-    if !chosen.is_empty() {
-        ctx.keys.lock.forget(|| {
-            removed.set(removed.get() + ctx.keys.delete(&profile, &entries)?);
-            ctx.update(|config| {
-                // Another removal may have taken the profile.
-                let Ok(name) = config.profiles.holder(&profile) else {
-                    return Ok(());
-                };
-                let mut settings: ProfileSettings = config.profiles.settings(&name)?;
-                for g in &chosen {
-                    settings.remove(&g.organization, &g.id);
-                }
-                config.profiles.set_settings(&name, &settings)
-            })
+    let (removed, patients) = (Cell::new(0), RefCell::new(BTreeSet::new()));
+    let take = || {
+        // Another removal may have taken the profile, and its keys with it.
+        let Some((_, settings)) = ctx.current(&profile)? else {
+            return Ok(());
+        };
+        let chosen = |g: &Grant| only.as_ref().is_none_or(|only| *only == g.entry());
+        let entries: Vec<String> = settings
+            .grants
+            .iter()
+            .filter(|g| chosen(g))
+            .map(Grant::entry)
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        removed.set(removed.get() + ctx.keys.delete(&profile, &entries)?);
+        ctx.update(|config| {
+            let name = config.profiles.holder(&profile)?;
+            let mut settings: ProfileSettings = config.profiles.settings(&name)?;
+            settings.grants.retain(|g| !entries.contains(&g.entry()));
+            config.profiles.set_settings(&name, &settings)
         })?;
+        patients.borrow_mut().extend(entries);
+        Ok(())
+    };
+    if had_vault || !settings.grants.is_empty() {
+        ctx.keys.lock.forget(take)?;
     }
     let removed = removed.get();
     // With nothing left in the vault, its key item goes too, so icanotes
@@ -375,7 +406,7 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     let mut cleared = false;
     let mut kept = 0;
     let vault = &ctx.keys.vault;
-    if args.forget && vault.dir().exists() {
+    if args.forget && (had_vault || removed > 0) {
         let said = |e: CliError| {
             lost_key(e).with_note(format_args!(
                 "{removed} stored key(s) of profile {name} were removed"
@@ -387,13 +418,12 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
             .forget(|| vault.clear_if_empty())
             .map_err(said)?;
         if !cleared {
-            let left = vault.list().map_err(said)?;
-            kept = left.names.len() + left.unreadable.len();
+            kept = ctx.keys.count();
         }
     }
     let v = json!({
         "profile": name,
-        "patients_removed": chosen.len(),
+        "patients_removed": patients.borrow().len(),
         "keys_removed": removed,
         "vault_cleared": cleared,
         "keys_kept_elsewhere": kept,
@@ -438,8 +468,9 @@ pub fn reset_question(ctx: &Ctx) -> String {
         Ok(n) => format!(", {n} of them of no profile in this config"),
     };
     format!(
-        "Remove every API key in {BIN}'s vault{others}, and the vault's key? They stay valid at ICANotes. \
-         Every --config shares the vault, and each key is stored again after"
+        "Remove every API key in {BIN}'s vault{others}, and the vault's key? Every --config shares the \
+         vault. The keys stay valid at ICANotes, which shows each one only once: you will have to store \
+         each key again yourself (`{BIN} auth login` or `{BIN} auth set-credential`)"
     )
 }
 

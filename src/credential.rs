@@ -11,7 +11,7 @@
 
 use pk_cli_auth::profile::{remove_vault_leftover, vault_leftovers};
 use pk_cli_auth::refresh_lock::RefreshLock;
-use pk_cli_auth::vault::{Held, KeyState, Vault, KEY_UNUSABLE};
+use pk_cli_auth::vault::{Held, KeyState, QuietLoad, Vault, KEY_UNUSABLE};
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{ProfileName, StoredProfile};
 use pk_cli_core::{CliError, Reason};
@@ -33,6 +33,12 @@ pub fn entry(organization: &str, patient: &str) -> String {
 
 fn encode(part: &str) -> String {
     part.replace('%', "%25").replace('/', "%2F")
+}
+
+/// The patient id in an [`entry`].
+fn patient_of(entry: &str) -> String {
+    let patient = entry.rsplit('/').next().unwrap_or(entry);
+    patient.replace("%2F", "/").replace("%25", "%")
 }
 
 /// The key and secret. No `Debug` that shows either.
@@ -118,16 +124,22 @@ impl KeyPair {
 }
 
 impl Credential {
-    /// Refuse one a newer release wrote.
-    pub fn usable(self) -> Result<Self, CliError> {
-        if self.format > FORMAT {
+    /// A vault entry's text as a key: `None` for one that does not read. The
+    /// format is looked at first, so one a newer release wrote in another shape is
+    /// its own error and is never taken for damage: ICANotes shows a secret once,
+    /// and that release can still read it.
+    fn read(text: &Secret) -> Result<Option<Self>, CliError> {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text.expose()) else {
+            return Ok(None);
+        };
+        if v["format"].as_u64().is_some_and(|f| f > u64::from(FORMAT)) {
             return Err(CliError::Auth(
                 "the stored API key was written by a newer release of icanotes".into(),
             )
             .because(Reason::CredentialUnreadable)
             .with_remedy("run `icanotes self-update`"));
         }
-        Ok(self)
+        Ok(serde_json::from_value(v).ok())
     }
 
     pub fn pair(&self) -> KeyPair {
@@ -141,6 +153,9 @@ impl Credential {
         Redactor::new([self.user_key.as_str(), self.user_secret.as_str()])
     }
 }
+
+/// A vault entry's file name ends so.
+const ENTRY_EXTENSION: &str = "pkv";
 
 /// The API keys, one per profile and patient, and the lock held around every
 /// write and removal.
@@ -157,12 +172,14 @@ impl Keys {
     }
 
     /// What is stored as `entry` for the profile. An entry that can never be
-    /// read is [`Held::Lost`], which names the command that removes it and
+    /// read is [`Held::Lost`], which names the command that removes it alone and
     /// quotes nothing of it. A keychain that did not give the vault's key is an
-    /// error: the entry is fine, and the same command works later.
+    /// error, and so is a key a newer release stored: the entry is fine.
     pub fn held(&self, profile: &StoredProfile, entry: &str) -> Result<Held<Credential>, CliError> {
-        let held: Held<Credential> = self.vault.held_json(&profile.storage().entry(entry))?;
-        Ok(held.map_lost(|e| remedied(e, profile.name())))
+        let held = self
+            .vault
+            .held(&profile.storage().entry(entry), Credential::read)?;
+        Ok(held.map_lost(|e| remedied(e, profile.name(), &patient_of(entry))))
     }
 
     /// The key, for a command that sends it: one that cannot be used is an
@@ -172,8 +189,7 @@ impl Keys {
         profile: &StoredProfile,
         entry: &str,
     ) -> Result<Option<Credential>, CliError> {
-        let held = self.held(profile, entry)?.into_result()?;
-        held.map(Credential::usable).transpose()
+        self.held(profile, entry)?.into_result()
     }
 
     pub fn put(
@@ -201,6 +217,26 @@ impl Keys {
     pub fn delete(&self, profile: &StoredProfile, entries: &[String]) -> Result<usize, CliError> {
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
         self.vault.remove_entries(profile.storage(), &entries)
+    }
+
+    /// Delete what the vault still has under the profile's storage name, with the
+    /// lock held: a key of v0.1.3 whose config write never came. Only when the
+    /// vault's key is at hand without a dialog; `None` when it is not, and
+    /// nothing was looked for.
+    pub fn sweep(&self, gone: &StoredProfile) -> Result<Option<usize>, CliError> {
+        match self.vault.load_key_quietly() {
+            Ok(QuietLoad::Loaded) => Ok(Some(self.vault.remove_owned(gone)?.removed)),
+            Ok(QuietLoad::Empty | QuietLoad::EmptyLocked) => Ok(Some(0)),
+            _ => Ok(None),
+        }
+    }
+
+    /// How many keys the vault holds, whoever's. Reads no keychain item.
+    pub fn count(&self) -> usize {
+        let files = std::fs::read_dir(self.vault.dir()).into_iter().flatten();
+        let entry =
+            |f: &std::fs::DirEntry| f.path().extension().is_some_and(|e| e == ENTRY_EXTENSION);
+        files.flatten().filter(entry).count()
     }
 
     /// The vault's part of `profiles leftovers`.
@@ -233,11 +269,12 @@ impl Keys {
 }
 
 /// A lost entry's error with icanotes' own command as its remedy.
-fn remedied(e: CliError, profile: &ProfileName) -> CliError {
+fn remedied(e: CliError, profile: &ProfileName, patient: &str) -> CliError {
     match e.reason() {
         Some(KEY_UNUSABLE) => lost_key(e),
         _ => e.with_remedy(format!(
-            "`{BIN} auth logout --profile {profile}`, then store the API key again"
+            "`{BIN} auth logout --profile {profile} --patient {patient}`, then store that patient's API \
+             key again"
         )),
     }
 }
@@ -335,13 +372,23 @@ mod tests {
         newer.format = FORMAT + 1;
         keys.put(&adult1, &name, &newer).unwrap();
         assert_eq!(keys.get(&adult1, &name).unwrap_err().exit_code(), 3);
+        // Of another shape too: it is not damage, and nothing says to remove it.
+        let shape = format!(r#"{{"format":{},"keys":["synthetic-x"]}}"#, FORMAT + 1);
+        keys.vault
+            .put("adult1/icanotes/1001", &Secret::new(shape))
+            .unwrap();
+        let e = keys.held(&adult1, &name).map(drop).unwrap_err();
+        assert_eq!(e.remedy(), Some("run `icanotes self-update`"));
+        assert!(!e.to_string().contains("synthetic-x"), "{e}");
         // One that is not an API key is named by the command that removes it.
         keys.vault
             .put("adult1/icanotes/1001", &Secret::new("not-a-key"))
             .unwrap();
         let e = keys.get(&adult1, &name).unwrap_err();
         assert!(
-            e.remedy().unwrap().contains("auth logout --profile adult1"),
+            e.remedy()
+                .unwrap()
+                .contains("auth logout --profile adult1 --patient 1001"),
             "{e}"
         );
         assert!(!e.to_string().contains("not-a-key"), "{e}");

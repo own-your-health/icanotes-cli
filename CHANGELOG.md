@@ -21,10 +21,16 @@
 - `auth login` and `auth set-credential` ask the keychain before the window
   opens or the secret is read. `auth status` returns a keychain error: until now
   it printed `"authenticated": false` and exit 0.
-- `auth logout` and `profiles remove` need no vault key. `auth reset` (new)
+- `auth logout` and `profiles remove` need no vault key. `profiles remove` also
+  removes a key that no patient of the profile names, which v0.1.3 could leave,
+  when the vault can be read without a dialog, and says so when it cannot. `auth reset` (new)
   removes every stored key, of every `--config`, and the vault's own key, for
   when that one is lost.
-- A key generated for a profile that was removed meanwhile is not stored.
+- A key generated for a profile that was removed meanwhile is not stored. When a
+  key cannot be stored, the profile lists what it listed before.
+- A key that a newer icanotes stored says so, also in another shape. It was called
+  damaged, with the advice to remove it. The advice for a damaged key names its
+  patient, and no longer removes the profile's other keys.
 - With `ICANOTES_KEYCHAIN_SERVICE` set, the kept browser profiles are left
   alone, and the vault is `vault/<service>/` beside the config.
 - Two icanotes commands that change the config at once both land.

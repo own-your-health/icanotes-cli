@@ -27,7 +27,7 @@ use icanotes::cli::{
 };
 use icanotes::client::{Api, Fetch, Reqwest};
 use icanotes::commands::{self, Ctx};
-use icanotes::config::{Config, ProfileSettings};
+use icanotes::config::{Config, Grant, ProfileSettings};
 use icanotes::credential::{KeyPair, Keys};
 use icanotes::export::{self, Plan};
 use icanotes::login::WindowRequest;
@@ -1092,6 +1092,7 @@ fn a_lost_vault_key_is_named_and_reset() {
     let mut ctx = upgraded(&dir, &mock, &keys);
     let asked = commands::auth::reset_question(&ctx);
     assert!(!asked.contains("of them"), "{asked}");
+    assert!(asked.contains("store each key again yourself"), "{asked}");
     keys.forget();
     let fresh = || Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
     ctx.keys = fresh();
@@ -1169,4 +1170,220 @@ fn a_damaged_key_is_named_in_its_row() {
             .0
             .authenticated
     );
+}
+
+/// A second patient in `adult1`, as the config and vault of v0.1.3 can hold one.
+fn with_second_patient(ctx: &Ctx) {
+    let profile = stored(ctx, "adult1");
+    ctx.update(|c| {
+        let mut s: ProfileSettings = c.profiles.settings(&adult1())?;
+        let second = Grant {
+            id: "100002".into(),
+            label: Some("other".into()),
+            ..s.grants[0].clone()
+        };
+        s.upsert(second);
+        c.profiles.set_settings(&adult1(), &s)
+    })
+    .unwrap();
+    let pair = KeyPair::new(OTHER_KEY, OTHER_SECRET).unwrap();
+    let key = pair.into_credential("100002".into(), "2026-01-02T03:04:05Z".into());
+    ctx.keys.put(&profile, "icanotes/100002", &key).unwrap();
+}
+
+/// The way out of one damaged key removes that patient's alone: ICANotes shows
+/// a secret once, so the healthy one must stay.
+#[test]
+fn a_damaged_keys_remedy_leaves_the_other_patients() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let ctx = upgraded(&dir, &mock, &Arc::new(MemoryKeys::new()));
+    with_second_patient(&ctx);
+    let put = |text: &str| {
+        let entry = "adult1/icanotes/100001";
+        ctx.keys.vault.put(entry, &Secret::new(text)).unwrap()
+    };
+    let first = || {
+        let (_, v) = commands::auth::status_of(&ctx, false).unwrap();
+        let rows = v["patients"].as_array().unwrap().clone();
+        assert!(rows[1].get("error").is_none(), "{v}");
+        rows[0]["error"].as_str().unwrap().to_string()
+    };
+    // One a newer release wrote in another shape is not damaged.
+    put(r#"{"format":2,"keys":[]}"#);
+    let newer = first();
+    assert!(
+        newer.contains("self-update") && !newer.contains("logout"),
+        "{newer}"
+    );
+    put("not-a-key");
+    let said = first();
+    assert!(
+        said.contains("icanotes auth logout --profile adult1 --patient 100001"),
+        "{said}"
+    );
+    commands::auth::run(
+        &ctx,
+        &AuthCmd::Logout(LogoutArgs {
+            patient: Some("100001".into()),
+            forget: false,
+        }),
+    )
+    .unwrap();
+    let left = settings(&ctx, "adult1").grants;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, "100002");
+    assert!(
+        commands::auth::status_of(&ctx, false)
+            .unwrap()
+            .0
+            .authenticated
+    );
+}
+
+/// A key that could not be stored leaves the profile listing what it listed.
+#[test]
+fn a_key_that_cannot_be_stored_lists_no_patient() {
+    let mock = Mock::start();
+    let dir = tmp();
+    for signed_in in [false, true] {
+        let dir = dir.join(signed_in.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = ctx(&dir, &mock);
+        if signed_in {
+            login(&ctx, Some("self")).unwrap();
+        }
+        let before = settings(&ctx, "adult1").grants;
+        // A directory is in the entry's place by the time the key is written.
+        let scratch = dir.join("scratch");
+        let name = Vault::new(MemoryKeys::new(), scratch.join("vault"));
+        let entry = stored(&ctx, "adult1").storage().entry("icanotes/100001");
+        name.put(&entry, &Secret::new("x")).unwrap();
+        let file = files(&scratch)[0].0.file_name().unwrap().to_owned();
+        let place = dir.join("vault").join(file);
+        ctx.window = Box::new(move |req: &WindowRequest| {
+            let pair = KeyPair::new(KEY, SECRET)?;
+            assert!(matches!((req.confirm)(&pair), Confirm::Ready));
+            assert_eq!(std::fs::remove_file(&place).is_ok(), signed_in);
+            std::fs::create_dir_all(place.join("in-the-way")).unwrap();
+            Ok(pair)
+        });
+        login(&ctx, Some("new")).unwrap_err();
+        let after = settings(&ctx, "adult1").grants;
+        let shape = |all: &[Grant]| serde_json::to_value(all).unwrap();
+        assert_eq!(shape(&after), shape(&before));
+    }
+}
+
+/// `auth logout` removes the keys the profile has once it holds the lock, also
+/// one another icanotes stored after this one read the config.
+#[test]
+fn a_logout_takes_a_key_stored_while_it_waited() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let ctx = ctx(&dir, &mock);
+    let (locked, waits) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let ctx = ctx_with(&dir, &mock, (KEY, SECRET));
+            let lock = Keys::with_vault(Vault::new(MemoryKeys::new(), dir.join("vault"))).lock;
+            lock.forget(|| {
+                let _ = locked.send(());
+                // Long enough for the logout to have read the config and wait.
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let s: ProfileSettings = serde_json::from_value(serde_json::json!({
+                    "grants": [{"id": PATIENT_ID, "organization": "icanotes",
+                                "stored_at": "2026-01-02T03:04:05Z", "method": "browser"}]
+                }))
+                .unwrap();
+                ctx.update(|c| c.profiles.set_settings(&adult1(), &s))
+            })
+            .unwrap();
+        });
+        waits.recv().unwrap();
+        logout(&ctx, false).unwrap();
+    });
+    assert!(settings(&ctx, "adult1").grants.is_empty());
+}
+
+/// `auth logout --forget` has removed the keys by the time it looks at the rest
+/// of the vault: counting those needs no vault key.
+#[test]
+fn a_logout_that_forgets_needs_no_vault_key() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(&dir, &mock, &keys);
+    keys.forget();
+    ctx.keys = Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+    logout(&ctx, true).unwrap();
+    assert!(settings(&ctx, "adult1").grants.is_empty());
+    assert_eq!(files(&dir).len(), 1, "adult2's");
+}
+
+/// v0.1.3 could leave a key with no patient listed for it. `profiles remove`
+/// takes it too when the vault reads without a dialog; else it stays and
+/// `profiles leftovers` has it.
+#[test]
+fn a_removed_profile_leaves_no_key_behind() {
+    let mock = Mock::start();
+    for dialog in [false, true] {
+        let dir = tmp();
+        let keys = Arc::new(MemoryKeys::new());
+        let mut ctx = upgraded(&dir, &mock, &keys);
+        let orphan = "adult1/icanotes/100009";
+        ctx.keys.vault.put(orphan, &Secret::new("{}")).unwrap();
+        ctx.keys = Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+        if dialog {
+            keys.refuse(Refusal::Denied);
+        }
+        remove(&ctx, "adult1").unwrap();
+        assert_eq!(files(&dir).len(), if dialog { 2 } else { 1 });
+        if dialog {
+            keys.reconnect();
+            let asked = commands::auth::reset_question(&ctx);
+            assert!(asked.contains("1 of them of no profile"), "{asked}");
+            let left = pk_cli_config::profile::leftovers::Leftover {
+                storage_name: StorageName::parse("adult1").unwrap(),
+                entries: 1,
+                browser_profile: false,
+                files: 0,
+            };
+            commands::profiles::remove_leftover(&ctx, &left).unwrap();
+            assert_eq!(files(&dir).len(), 1);
+        }
+        ctx.profile = Some("adult2".into());
+        assert!(
+            commands::auth::status_of(&ctx, false)
+                .unwrap()
+                .0
+                .authenticated
+        );
+    }
+}
+
+/// Settings that do not read name no patient, so the removal needs the vault's
+/// key: not given, the browser profile and the keys stay.
+#[test]
+fn a_profile_with_settings_that_do_not_read_is_removed_whole_or_not_at_all() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let mut ctx = upgraded(&dir, &mock, &keys);
+    let config = dir.join("config.json");
+    let mut c: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    c["profiles"]["adult1"]["grants"] = "not a list".into();
+    std::fs::write(&config, c.to_string()).unwrap();
+    keys.refuse(Refusal::Denied);
+    ctx.forget_browser = Box::new(|_| panic!("the browser profile was touched"));
+    let e = remove(&ctx, "adult1").unwrap_err();
+    assert_eq!(e.reason(), Some(Reason::KeyNotRead), "{e}");
+    assert_eq!(files(&dir).len(), 2);
+    assert!(ctx.configured().unwrap().stored(&adult1()).is_ok());
+
+    keys.reconnect();
+    ctx.forget_browser = Box::new(|_| Ok(false));
+    remove(&ctx, "adult1").unwrap();
+    assert_eq!(files(&dir).len(), 1);
+    assert!(ctx.configured().unwrap().stored(&adult1()).is_err());
 }

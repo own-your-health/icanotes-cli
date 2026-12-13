@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::Vault;
-use pk_cli_config::profile::{Profiles, StorageName, StoredProfile};
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_secrets::CredentialStore;
@@ -175,6 +175,20 @@ impl Ctx {
     pub fn profile(&self, config: &Config) -> Result<StoredProfile, CliError> {
         let given = self.profile.as_deref();
         require_profile(given, &config.profiles, BIN, EarlierSignIns::Never)
+    }
+
+    /// The profile's settings as they are now, whatever it was renamed to; `None`
+    /// once it was removed, also when one of its name was added since.
+    pub fn current(
+        &self,
+        p: &StoredProfile,
+    ) -> Result<Option<(ProfileName, ProfileSettings)>, CliError> {
+        let profiles = self.configured()?;
+        let Ok(name) = profiles.holder(p) else {
+            return Ok(None);
+        };
+        let s = profiles.settings(&name)?;
+        Ok(Some((name, s)))
     }
 
     pub fn settings(

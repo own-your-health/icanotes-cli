@@ -29,7 +29,7 @@ Portal has been disabled".
 
 ## Status
 
-v0.1. Built and tested against ICANotes' published API documentation and a
+Built and tested against ICANotes' published API documentation and a
 local mock serving a synthetic patient. `docs/api.md` records what has and has
 not been confirmed on a signed-in account.
 

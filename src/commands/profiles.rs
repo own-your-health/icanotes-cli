@@ -3,6 +3,8 @@
 //! profile beside its config entry: the API keys of its patients in the vault
 //! and its browser profile, under its storage name.
 
+use std::cell::Cell;
+
 use pk_cli_auth::profile::remove_with_browser;
 use pk_cli_config::profile::command::{
     run_without_adopt, update_in, Change, DropEntry, ProfileHost, ProfilesWithoutAdopt,
@@ -12,7 +14,7 @@ use pk_cli_config::profile::{Profiles, StoredProfile};
 use pk_cli_core::CliError;
 
 use super::{Ctx, BIN};
-use crate::config::{Config, ProfileSettings};
+use crate::config::Config;
 
 pub fn run(ctx: &Ctx, cmd: &ProfilesWithoutAdopt) -> Result<(), CliError> {
     run_without_adopt(cmd, &Host(ctx), &ctx.common)
@@ -41,9 +43,20 @@ impl ProfileHost for Host<'_> {
     /// out of reach, with everything in place.
     fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
         let ctx = self.0;
-        let check = || ctx.keys.vault.reachable();
-        let delete = || delete_keys(ctx, gone);
-        let removed = remove_with_browser(
+        // What the settings do not name is found with the vault's key.
+        let check = || match ctx.current(gone) {
+            Ok(_) => ctx.keys.vault.reachable(),
+            Err(_) => ctx.keys.read_key(),
+        };
+        let unswept = Cell::new(false);
+        let removed = Cell::new(0);
+        let delete = || {
+            let (n, swept) = delete_keys(ctx, gone)?;
+            removed.set(removed.get() + n);
+            unswept.set(!swept);
+            Ok(())
+        };
+        remove_with_browser(
             &ctx.keys.lock,
             gone,
             check,
@@ -51,7 +64,14 @@ impl ProfileHost for Host<'_> {
             delete,
             drop_entry,
         )?;
-        if removed {
+        if unswept.get() && ctx.keys.count() > 0 {
+            ctx.note(format!(
+                "Only the keys of the patients the profile lists were looked for: `{BIN} profiles \
+                 leftovers` lists any other kept under `{}`",
+                gone.storage()
+            ));
+        }
+        if removed.get() > 0 {
             ctx.note("The API key stays valid at ICANotes until it is deleted on the portal's FHIR API Access page.");
         }
         Ok(())
@@ -80,23 +100,27 @@ pub fn remove_leftover(ctx: &Ctx, left: &Leftover) -> Result<(), CliError> {
     ctx.keys.remove_leftover(left)
 }
 
-/// Delete the API keys of every patient the profile lists, by name, which needs
-/// no vault key. Settings that do not read name none: then what is under the
-/// storage name is found by listing the vault, which does.
-fn delete_keys(ctx: &Ctx, gone: &StoredProfile) -> Result<bool, CliError> {
-    let profiles = ctx.configured()?;
-    let Ok(name) = profiles.holder(gone) else {
-        // Another removal took the profile, and its keys with it.
-        return Ok(false);
-    };
-    match profiles.settings::<ProfileSettings>(&name) {
-        Ok(s) => {
+/// Delete the profile's API keys, and say how many there were: those of the
+/// patients it lists by name, which needs no vault key, then whatever else is
+/// under its storage name when the vault's key is at hand without a dialog
+/// ([`Keys::sweep`](crate::credential::Keys::sweep)); whether that was looked for.
+/// Settings that do not read name no patient: then the key is needed.
+fn delete_keys(ctx: &Ctx, gone: &StoredProfile) -> Result<(usize, bool), CliError> {
+    match ctx.current(gone) {
+        Ok(None) => {
+            // Another removal took the profile, and its keys with it.
+            Ok((0, true))
+        }
+        Ok(Some((_, s))) => {
             let entries: Vec<String> = s.grants.iter().map(|g| g.entry()).collect();
-            Ok(ctx.keys.delete(gone, &entries)? > 0)
+            let listed = ctx.keys.delete(gone, &entries)?;
+            let swept = ctx.keys.sweep(gone)?;
+            Ok((listed + swept.unwrap_or(0), swept.is_some()))
         }
         Err(_) => {
             let removed = ctx.keys.vault.remove_profile(gone.storage());
-            removed.map(|_| true).map_err(crate::credential::lost_key)
+            let removed = removed.map_err(crate::credential::lost_key)?;
+            Ok((removed.removed, true))
         }
     }
 }
