@@ -1306,6 +1306,44 @@ fn a_logout_takes_a_key_stored_while_it_waited() {
     assert!(settings(&ctx, "adult1").grants.is_empty());
 }
 
+/// A sign-in that held the lock had listed its patient when the logout's first
+/// pass ran, and stores the key after it: the second pass takes that key too.
+#[test]
+fn a_logout_during_a_sign_in_leaves_no_key() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let ctx = ctx(&dir, &mock);
+    let (listed, waits) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let ctx = ctx_with(&dir, &mock, (KEY, SECRET));
+            ctx.keys
+                .lock
+                .forget(|| {
+                    let s: ProfileSettings = serde_json::from_value(serde_json::json!({
+                        "grants": [{"id": PATIENT_ID, "organization": "icanotes",
+                                    "stored_at": "2026-01-02T03:04:05Z", "method": "browser"}]
+                    }))
+                    .unwrap();
+                    ctx.update(|c| c.profiles.set_settings(&adult1(), &s))?;
+                    listed.send(()).unwrap();
+                    while !settings(&ctx, "adult1").grants.is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    let key = KeyPair::new(KEY, SECRET)?
+                        .into_credential(PATIENT_ID.into(), "2026-01-02T03:04:05Z".into());
+                    let entry = format!("icanotes/{PATIENT_ID}");
+                    ctx.keys.put(&stored(&ctx, "adult1"), &entry, &key)
+                })
+                .unwrap();
+        });
+        waits.recv().unwrap();
+        logout(&ctx, false).unwrap();
+    });
+    assert!(settings(&ctx, "adult1").grants.is_empty());
+    assert!(files(&dir).is_empty(), "the key stayed");
+}
+
 /// `auth logout --forget` has removed the keys by the time it looks at the rest
 /// of the vault: counting those needs no vault key.
 #[test]

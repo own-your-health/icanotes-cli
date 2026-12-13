@@ -372,29 +372,29 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     // stored goes too.
     let (removed, patients) = (Cell::new(0), RefCell::new(BTreeSet::new()));
     let take = || {
-        // Another removal may have taken the profile, and its keys with it.
-        let Some((_, settings)) = ctx.current(&profile)? else {
-            return Ok(());
-        };
         let chosen = |g: &Grant| only.as_ref().is_none_or(|only| *only == g.entry());
-        let entries: Vec<String> = settings
-            .grants
-            .iter()
-            .filter(|g| chosen(g))
-            .map(Grant::entry)
-            .collect();
+        // Another removal may have taken the profile.
+        let now = ctx.current(&profile)?;
+        if let Some((_, settings)) = &now {
+            let entries = settings.grants.iter().filter(|g| chosen(g));
+            patients.borrow_mut().extend(entries.map(Grant::entry));
+        }
+        // With what the first pass took out of the config as well: a sign-in that
+        // held the lock had listed its patient by then and stores the key after.
+        let entries: Vec<String> = patients.borrow().iter().cloned().collect();
         if entries.is_empty() {
             return Ok(());
         }
         removed.set(removed.get() + ctx.keys.delete(&profile, &entries)?);
+        if now.is_none() {
+            return Ok(());
+        }
         ctx.update(|config| {
             let name = config.profiles.holder(&profile)?;
             let mut settings: ProfileSettings = config.profiles.settings(&name)?;
             settings.grants.retain(|g| !entries.contains(&g.entry()));
             config.profiles.set_settings(&name, &settings)
-        })?;
-        patients.borrow_mut().extend(entries);
-        Ok(())
+        })
     };
     if had_vault || !settings.grants.is_empty() {
         ctx.keys.lock.forget(take)?;

@@ -135,7 +135,7 @@ keychain and the lock give:
 
 | Exit code | When |
 | --- | --- |
-| 1 | From the keychain: the vault's key is lost (`icanotes auth reset`), what is stored does not read (`icanotes auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 1 | From the keychain: the vault's key is lost (`icanotes auth reset`), what is stored for a patient does not read (`icanotes auth logout --profile <NAME> --patient <ID>`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
 | 3 | ICANotes refused the API key, or none is stored. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
 | 5 | ICANotes did not answer or refused for now; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another icanotes held the lock on the stored keys for too long. After that last one `auth logout` has deleted the keys: run it again to finish |
 
