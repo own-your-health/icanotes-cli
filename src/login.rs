@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pk_cli_browser::{Capture, Captured, Confirm, HostRule, Launch};
-use pk_cli_config::profile::ProfileName;
+use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::CliError;
 use serde::Deserialize;
 
@@ -81,7 +81,7 @@ pub const KEY_EXPRESSION: &str = r#"(() => {
 
 /// What the window is asked to do.
 pub struct WindowRequest<'a> {
-    pub profile: &'a ProfileName,
+    pub profile: &'a StoredProfile,
     /// Where the window opens.
     pub url: &'a str,
     /// The host the key is read from.
@@ -145,11 +145,12 @@ pub fn portal_disabled(profile: &str) -> CliError {
     ))
 }
 
-/// Chrome, through pk-cli-browser.
-pub fn chrome_window() -> Window {
-    Box::new(|req: &WindowRequest| {
+/// Chrome, through pk-cli-browser, in the profile's kept browser profile, or
+/// with `fresh` in a new one that is not kept.
+pub fn chrome_window(fresh: bool) -> Window {
+    Box::new(move |req: &WindowRequest| {
         let confirm = req.confirm.clone();
-        let profile = req.profile.as_str().to_string();
+        let profile = req.profile.name().to_string();
         let capture = Capture::new("ICANotes patient portal", HostRule::exact(req.host)?)
             .expression(KEY_EXPRESSION)
             .confirm(
@@ -168,7 +169,8 @@ pub fn chrome_window() -> Window {
         let captured = pk_cli_browser::capture(
             Launch::new(crate::commands::BIN)
                 .url(req.url)
-                .profile_name(req.profile.as_str()),
+                .profile_name(req.profile.storage())
+                .fresh_profile(fresh),
             &capture,
             req.timeout,
         )?;

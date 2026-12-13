@@ -15,6 +15,9 @@ is a dummy: the patient is `Alex Testpatient`, born 1900-01-01 (no living person
 (`MU2014-SYN-100001`, patient id `100001`); codes are `0000` or public LOINC and
 NUCC shapes.
 
+`written-by-v0.1.3.json` is a config, vault and vault key that v0.1.3's own
+code wrote, with the mock's pair and a made-up vault key.
+
 | File | Endpoint it answers |
 |---|---|
 | `PatientID.json` | `PatientID` |

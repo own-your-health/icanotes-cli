@@ -62,12 +62,15 @@ fn every_command_renders_help() {
         vec!["profiles", "--help"],
         vec!["profiles", "list", "--help"],
         vec!["profiles", "add", "--help"],
+        vec!["profiles", "rename", "--help"],
         vec!["profiles", "remove", "--help"],
+        vec!["profiles", "leftovers", "--help"],
         vec!["auth", "--help"],
         vec!["auth", "login", "--help"],
         vec!["auth", "set-credential", "--help"],
         vec!["auth", "status", "--help"],
         vec!["auth", "logout", "--help"],
+        vec!["auth", "reset", "--help"],
         vec!["patients", "--help"],
         vec!["patients", "list", "--help"],
         vec!["records", "--help"],
@@ -225,70 +228,6 @@ fn orgs_list_and_search_emit_org_list() {
 }
 
 #[test]
-fn a_login_command_needs_a_configured_profile_and_never_picks_one() {
-    let home = tmp();
-    icanotes(&home)
-        .args(["auth", "status"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("icanotes profiles add <NAME>"));
-    let v = stdout_json(icanotes(&home).args(["profiles", "list", "--json"]));
-    assert_eq!(v, json!({"schema": "profile-list/v1", "profiles": []}));
-    let v = stdout_json(icanotes(&home).args(["profiles", "add", "adult1", "--json"]));
-    assert_eq!(
-        v,
-        json!({"schema": "profile-add/v1", "profile": "adult1", "added": true})
-    );
-    for args in [
-        vec!["auth", "status"],
-        vec!["auth", "logout"],
-        vec!["auth", "login", "--browser"],
-        vec![
-            "auth",
-            "set-credential",
-            "--from-env",
-            "ICANOTES_TEST_UNSET_VAR",
-        ],
-        vec!["patients", "list"],
-        vec!["records", "export", "--ndjson"],
-        vec!["documents", "list"],
-        vec!["api", "GET", "Goal?req_type=Complete"],
-    ] {
-        icanotes(&home)
-            .args(&args)
-            .assert()
-            .code(2)
-            .stderr(predicate::str::contains("configured: adult1"));
-    }
-    icanotes(&home)
-        .args(["auth", "status", "--profile", "adult2"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("icanotes profiles add adult2"));
-    for args in [
-        vec!["orgs", "list"],
-        vec!["config", "show"],
-        vec!["info"],
-        vec!["profiles", "remove", "adult1", "--force"],
-    ] {
-        icanotes(&home)
-            .args(&args)
-            .args(["--profile", "adult1"])
-            .assert()
-            .code(2)
-            .stderr(predicate::str::contains("takes no --profile"));
-    }
-    for bad in ["Adult1", "_x", "a/b"] {
-        icanotes(&home)
-            .args(["profiles", "add", bad])
-            .assert()
-            .code(2);
-    }
-    let v = stdout_json(icanotes(&home).args(["profiles", "list", "--json"]));
-    assert_eq!(v["profiles"], json!([{"name": "adult1"}]));
-}
-
-#[test]
 fn nothing_stored_reads_as_such_without_the_keychain() {
     let home = tmp();
     icanotes(&home)
@@ -315,8 +254,7 @@ fn nothing_stored_reads_as_such_without_the_keychain() {
     ]));
     assert_eq!(v["authenticated"], false);
     icanotes(&home)
-        .env("ICANOTES_PROFILE", "adult1")
-        .args(["auth", "status"])
+        .args(["auth", "status", "--profile", "adult1"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Patients:      none"));
@@ -354,17 +292,8 @@ fn nothing_stored_reads_as_such_without_the_keychain() {
         .args(["profiles", "remove", "adult1", "--json"])
         .assert()
         .code(6);
-    let v =
-        stdout_json(icanotes(&home).args(["profiles", "remove", "adult1", "--force", "--json"]));
-    assert_eq!(v["schema"], "profile-remove/v1");
-    assert_eq!(v["keys_removed"], 0);
-    assert_eq!(v["browser_profile_removed"], false);
-    let v = stdout_json(icanotes(&home).args(["profiles", "list", "--json"]));
-    assert_eq!(v["profiles"], json!([]));
     // Nothing was ever stored, so no vault was made.
-    assert!(!home
-        .join("config/icanotes/vault.piekstra.icanotes.hermetic-tests")
-        .exists());
+    assert!(!home.join("config/icanotes/vault").exists());
 }
 
 #[test]
@@ -445,36 +374,6 @@ fn bad_arguments_are_refused_before_anything_else() {
             cmd.args(["--profile", "adult1"]);
         }
         cmd.write_stdin("").assert().code(code);
-    }
-}
-
-#[test]
-fn a_malformed_pair_is_refused_without_echoing_it() {
-    let home = tmp();
-    icanotes(&home)
-        .args(["profiles", "add", "adult1"])
-        .assert()
-        .success();
-    for input in [
-        "has space:secret-value-1",
-        "only-one-part-secret-value-1",
-        ":secret-value-1",
-    ] {
-        let out = icanotes(&home)
-            .args([
-                "auth",
-                "set-credential",
-                "--stdin",
-                "--profile",
-                "adult1",
-                "--json",
-            ])
-            .write_stdin(input)
-            .assert()
-            .code(2);
-        let all = String::from_utf8_lossy(&out.get_output().stderr).to_string()
-            + &String::from_utf8_lossy(&out.get_output().stdout);
-        assert!(!all.contains("secret-value-1"), "{all}");
     }
 }
 

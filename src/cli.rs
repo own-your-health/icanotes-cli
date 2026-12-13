@@ -4,9 +4,23 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
+use pk_cli_config::profile::command::ProfilesWithoutAdopt;
+use pk_cli_config::profile::{FlagHelp, ProfileFlag};
 use pk_cli_core::CommonArgs;
 use pk_cli_secrets::SecretSourceArgs;
 use pk_cli_selfupdate::SelfUpdateArgs;
+
+/// What `--profile`'s help says.
+#[derive(Debug, Clone)]
+pub struct Help;
+
+impl FlagHelp for Help {
+    const ABOUT: &'static str = "The login to use, one per patient-portal account. Every command that uses an API \
+                                 key (auth, patients, records, documents, api) requires it, except `auth reset`, \
+                                 which covers every profile; `auth reset` and the other commands refuse it. \
+                                 There is no default.";
+    const SIGN_IN: &'static str = "auth login --browser --profile <NAME>";
+}
 
 /// Pull your own records from a practice on ICANotes (patientonlineportal.com)
 /// through the patient API key its portal generates. Unofficial; not
@@ -21,13 +35,8 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH", env = "ICANOTES_CONFIG")]
     pub config: Option<PathBuf>,
 
-    /// The login to use: one patient-portal account, added with `icanotes
-    /// profiles add`. Required by `auth`, `patients`, `records`, `documents`
-    /// and `api`, and refused by every other command (`profiles remove`
-    /// takes the name as its argument); `ICANOTES_PROFILE` when not given.
-    /// There is no default.
-    #[arg(long, global = true, value_name = "NAME")]
-    pub profile: Option<String>,
+    #[command(flatten)]
+    pub profile: ProfileFlag<Help>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -38,10 +47,11 @@ pub enum Command {
     /// The organization icanotes reaches: ICANotes' patient API (org-list/v1).
     #[command(subcommand)]
     Orgs(OrgsCmd),
-    /// The logins icanotes keeps, one per patient-portal account
-    /// (profile-list/v1).
+    /// The logins icanotes keeps, one per patient-portal account: list, add,
+    /// rename and remove them, and list what no profile has
+    /// (profile-list/v1, profile-change/v1, profile-leftovers/v1).
     #[command(subcommand)]
-    Profiles(ProfilesCmd),
+    Profiles(ProfilesWithoutAdopt),
     /// The patient API key: generated in the portal and stored, checked,
     /// removed.
     #[command(subcommand)]
@@ -71,21 +81,22 @@ pub enum Command {
 }
 
 impl Command {
-    /// Whether the command runs as a profile, so `--profile` means
-    /// something to it.
-    pub fn uses_profile(&self) -> bool {
+    /// The command's name, when it does not run as a profile and refuses
+    /// `--profile`.
+    pub fn without_profile(&self) -> Option<&'static str> {
         match self {
+            Command::Auth(AuthCmd::Reset { .. }) => Some("auth reset"),
             Command::Auth(_)
             | Command::Patients(_)
             | Command::Records(_)
             | Command::Documents(_)
-            | Command::Api(_) => true,
-            Command::Orgs(_)
-            | Command::Profiles(_)
-            | Command::Config(_)
-            | Command::SelfUpdate(_)
-            | Command::Completions { .. }
-            | Command::Info => false,
+            | Command::Api(_) => None,
+            Command::Orgs(_) => Some("orgs"),
+            Command::Profiles(_) => Some("profiles"),
+            Command::Config(_) => Some("config"),
+            Command::SelfUpdate(_) => Some("self-update"),
+            Command::Completions { .. } => Some("completions"),
+            Command::Info => Some("info"),
         }
     }
 }
@@ -97,28 +108,6 @@ pub enum OrgsCmd {
     List,
     /// The organizations whose name or other names contain every word of TEXT.
     Search { text: String },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ProfilesCmd {
-    /// The configured profiles (profile-list/v1).
-    #[command(visible_alias = "ls")]
-    List,
-    /// Add a profile: one patient-portal account (`adult1`). Then `icanotes
-    /// auth login --browser --profile <NAME>` stores its key.
-    Add {
-        /// 1 to 32 lowercase letters, digits, `-` or `_`.
-        name: String,
-    },
-    /// Remove a profile with its stored keys and its browser profile. Asks
-    /// first; --force to run without asking. The keys stay valid at ICANotes
-    /// until deleted on the portal's FHIR API Access page.
-    Remove {
-        name: String,
-        /// Remove without asking.
-        #[arg(long)]
-        force: bool,
-    },
 }
 
 /// `auth login --timeout`'s default, in minutes.
@@ -141,8 +130,18 @@ pub enum AuthCmd {
     Status(StatusArgs),
     /// Remove the profile's stored keys (all, or the one --patient names);
     /// --forget also deletes the vault's Keychain key once none is left.
-    /// They stay valid at ICANotes until deleted on the portal.
+    /// They stay valid at ICANotes until deleted on the portal. The browser
+    /// profile stays; `profiles remove` deletes it.
     Logout(LogoutArgs),
+    /// Remove every stored key and the vault's Keychain key (auth-reset/v1):
+    /// the way out when that key is lost. Every --config shares the one vault,
+    /// so the keys of the others go too. Asks first; without a terminal it
+    /// needs --force (exit 6).
+    Reset {
+        /// Reset without asking.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Args, Debug)]

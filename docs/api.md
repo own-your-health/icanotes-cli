@@ -62,7 +62,7 @@ no consent screen: the key and secret are the patient's.
   `auth set-credential` (stdin, `--from-env` or a prompt that does not echo).
 - A pair belongs to one patient. `PatientID` (below) gives that patient's id;
   icanotes stores the pair with it, as the vault entry
-  `<profile>/icanotes/<patient id>`.
+  `<storage name>/icanotes/<patient id>`.
 
 ## Requests
 

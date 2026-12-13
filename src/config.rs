@@ -3,7 +3,7 @@
 //! the patients whose API keys it holds. The keys and secrets themselves live
 //! in icanotes' vault, never here.
 
-use pk_cli_config::profile::Profiles;
+use pk_cli_config::profile::{Profiles, StoredProfile};
 use pk_cli_core::CliError;
 use pk_med_records::{Organization, PatientContext};
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,7 @@ pub struct Config {
 }
 
 /// A profile's settings: the patients whose keys its login generated. Their
-/// keys and secrets are in the vault, as `<profile>/icanotes/<patient id>`.
+/// keys and secrets are in the vault, as `<storage name>/icanotes/<patient id>`.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ProfileSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -62,12 +62,13 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// The vault entry holding this grant's key and secret.
-    pub fn entry(&self, profile: &str) -> String {
-        crate::credential::entry(profile, &self.organization, &self.id)
+    /// The vault entry holding this grant's key and secret, after the
+    /// profile's storage name.
+    pub fn entry(&self) -> String {
+        crate::credential::entry(&self.organization, &self.id)
     }
 
-    pub fn context(&self, profile: &str) -> PatientContext {
+    pub fn context(&self, profile: &StoredProfile) -> PatientContext {
         PatientContext {
             id: self.id.clone(),
             organization: self.organization.clone(),
@@ -77,7 +78,7 @@ impl Grant {
             member_role: None,
             fhir_user: None,
             name: None,
-            session: Some(self.entry(profile)),
+            session: Some(profile.storage().entry(&self.entry())),
         }
     }
 }
@@ -327,7 +328,9 @@ mod tests {
 
     #[test]
     fn a_grant_is_a_patient_context_naming_its_vault_entry() {
-        let c = grant("1001", Some("adult1")).context("adult1");
+        let profiles: Profiles = serde_json::from_str(r#"{"adult1":{}}"#).unwrap();
+        let name = pk_cli_config::profile::ProfileName::parse("adult1").unwrap();
+        let c = grant("1001", Some("adult1")).context(&profiles.stored(&name).unwrap());
         assert_eq!(c.session.as_deref(), Some("adult1/icanotes/1001"));
         assert_eq!(c.kind.as_deref(), Some("patient"));
     }

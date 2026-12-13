@@ -49,8 +49,8 @@ portal login. Name it for the person, as in `me`:
 icanotes profiles add me
 ```
 
-Every command that uses a key needs `--profile <NAME>` or
-`ICANOTES_PROFILE`. There is no default.
+Every command that uses a key needs `--profile <NAME>`. There is no
+default.
 
 ## 3. Generate the key and store it
 
@@ -60,8 +60,8 @@ icanotes auth login --browser --profile me --label me
 
 1. icanotes opens Chrome at the portal's sign-in, in the profile's own
    browser profile
-   (`~/Library/Application Support/piekstra.icanotes/browser-profile-me` on
-   macOS).
+   (`~/Library/Application Support/piekstra.icanotes/browser-profile-<storage name>`
+   on macOS).
 2. Sign in.
 3. Open My History, then FHIR API Access, and choose Generate New
    Credentials.

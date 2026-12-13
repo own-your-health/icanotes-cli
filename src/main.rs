@@ -18,16 +18,9 @@ fn main() {
 }
 
 fn run(cli: &Cli) -> Result<(), CliError> {
-    if cli.profile.is_some() && !cli.command.uses_profile() {
-        return Err(CliError::Usage(
-            "this command does not run as a profile, so it takes no --profile".into(),
-        )
-        .with_remedy(match &cli.command {
-            Command::Profiles(_) => {
-                "name the profile as the argument: `icanotes profiles remove <NAME>`"
-            }
-            _ => "leave out --profile",
-        }));
+    let given = cli.profile.profile.clone();
+    if let Some(command) = cli.command.without_profile() {
+        pk_med_records::refuse_profile(given.as_deref(), BIN, command)?;
     }
     // Commands that need neither the config nor the vault run first, so
     // `info` and `completions` work wherever the binary does.
@@ -51,7 +44,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         _ => {}
     }
-    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone(), cli.profile.clone())?;
+    let ctx = Ctx::for_binary(cli.common.clone(), cli.config.clone(), given)?;
     match &cli.command {
         Command::Orgs(cmd) => commands::orgs::run(&ctx, cmd),
         Command::Profiles(cmd) => commands::profiles::run(&ctx, cmd),

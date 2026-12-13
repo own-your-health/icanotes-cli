@@ -12,19 +12,20 @@ pub mod profiles;
 pub mod records;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
+use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_auth::vault::Vault;
-use pk_cli_config::profile::{self, ProfileName};
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{CliError, CommonArgs};
 use pk_cli_secrets::CredentialStore;
+use pk_med_records::{require_profile, EarlierSignIns};
 
 use crate::cli::PatientArgs;
 use crate::client::{Api, Fetch, Reqwest};
 use crate::config::{Config, Grant, ProfileSettings, ORG_ID};
-use crate::credential::{self, Credential};
+use crate::credential::{Credential, Keys};
 use crate::login::Window;
 use crate::ratelimit::RateLimiter;
 
@@ -71,15 +72,13 @@ pub fn setup_state(config: Option<PathBuf>) -> serde_json::Value {
 /// Names the keychain service a run uses instead of `piekstra.icanotes`.
 /// For the test suite and for dogfooding: a service that holds nothing reads
 /// as signed out without a keychain prompt. With it, the vault lives beside
-/// the config file (`vault.<service>/`), so a test's entries never meet the
-/// real vault's key.
+/// the config file (`vault/<service>/`), so a test's entries never meet the
+/// real vault's key, a sign-in uses a browser profile that is not kept, and
+/// the kept ones are left alone.
 pub const KEYCHAIN_SERVICE_ENV: &str = "ICANOTES_KEYCHAIN_SERVICE";
 
-/// The environment's fallback for `--profile`.
-pub const PROFILE_ENV: &str = "ICANOTES_PROFILE";
-
 /// Removes a profile's kept browser profile; whether there was one.
-pub type ForgetBrowser = Box<dyn Fn(&ProfileName) -> Result<bool, CliError>>;
+pub type ForgetBrowser = Box<dyn Fn(&StorageName) -> Result<bool, CliError>>;
 
 /// Makes the transport for one run.
 pub type MakeFetch = Box<dyn Fn() -> Result<Box<dyn Fetch>, CliError>>;
@@ -89,7 +88,7 @@ pub struct Ctx {
     pub store: ConfigStore,
     /// `--profile`, before it is checked against the config.
     pub profile: Option<String>,
-    pub vault: Arc<Vault>,
+    pub keys: Keys,
     pub fetch: MakeFetch,
     pub window: Window,
     pub forget_browser: ForgetBrowser,
@@ -112,22 +111,28 @@ impl Ctx {
             .parent()
             .map(|d| d.to_path_buf())
             .ok_or_else(|| CliError::Other("the config path has no directory".into()))?;
-        let vault = match keychain_override() {
-            Some(service) => Vault::new(
+        let service = keychain_override();
+        let hermetic = service.is_some();
+        let keys = match service {
+            Some(service) => Keys::with_vault(Vault::new(
                 CredentialStore::new(service.clone()),
-                dir.join(format!("vault.{service}")),
-            ),
-            None => Vault::for_binary(BIN)?,
+                dir.join("vault").join(&service),
+            )),
+            None => Keys {
+                vault: Vault::for_binary(BIN)?,
+                lock: RefreshLock::for_binary(BIN)?,
+            },
         };
         Ok(Ctx {
             common,
             store,
             profile,
-            vault: Arc::new(vault),
+            keys,
             fetch: Box::new(|| Ok(Box::new(Reqwest::new(BIN, VERSION)?) as Box<dyn Fetch>)),
-            window: crate::login::chrome_window(),
-            forget_browser: Box::new(|profile| {
-                pk_cli_browser::forget_named_profile(BIN, profile.as_str()).map_err(CliError::from)
+            window: crate::login::chrome_window(hermetic),
+            forget_browser: Box::new(move |storage| match hermetic {
+                true => Ok(false),
+                false => pk_cli_browser::forget_named_profile(BIN, storage).map_err(CliError::from),
             }),
             rate_file: Some(dir.join("rate.json")),
         })
@@ -149,35 +154,49 @@ impl Ctx {
         self.store.load()
     }
 
-    /// Write the config. Its grants carry patient ids, and
-    /// `ConfigStore::save` (cli-common v0.33.1) writes it owner-only and
-    /// whole.
-    pub fn save_config(&self, config: &Config) -> Result<(), CliError> {
-        self.store.save(config)
+    /// Change the config as it is now and write it, as one step no other
+    /// icanotes comes between. Its grants carry patient ids: it is written
+    /// owner-only and whole.
+    pub fn update<T>(
+        &self,
+        change: impl FnOnce(&mut Config) -> Result<T, CliError>,
+    ) -> Result<T, CliError> {
+        self.store.update(change)
     }
 
-    /// The profile this command runs as: `--profile`, else
-    /// `ICANOTES_PROFILE`. It must be configured; there is no default.
-    pub fn profile(&self, config: &Config) -> Result<ProfileName, CliError> {
-        profile::resolve(self.profile.as_deref(), PROFILE_ENV, &config.profiles, BIN)
+    /// The profiles in the config as it is now.
+    pub fn configured(&self) -> Result<Profiles, CliError> {
+        Ok(self.config_unchecked()?.profiles)
+    }
+
+    /// The profile this command runs as: `--profile`, which must be given and
+    /// configured. There is no default. icanotes has had profiles from its
+    /// first release.
+    pub fn profile(&self, config: &Config) -> Result<StoredProfile, CliError> {
+        let given = self.profile.as_deref();
+        require_profile(given, &config.profiles, BIN, EarlierSignIns::Never)
+    }
+
+    /// The profile's settings as they are now, whatever it was renamed to; `None`
+    /// once it was removed, also when one of its name was added since.
+    pub fn current(
+        &self,
+        p: &StoredProfile,
+    ) -> Result<Option<(ProfileName, ProfileSettings)>, CliError> {
+        let profiles = self.configured()?;
+        let Ok(name) = profiles.holder(p) else {
+            return Ok(None);
+        };
+        let s = profiles.settings(&name)?;
+        Ok(Some((name, s)))
     }
 
     pub fn settings(
         &self,
         config: &Config,
-        profile: &ProfileName,
+        profile: &StoredProfile,
     ) -> Result<ProfileSettings, CliError> {
-        config.profiles.settings(profile)
-    }
-
-    pub fn save_settings(
-        &self,
-        profile: &ProfileName,
-        settings: &ProfileSettings,
-    ) -> Result<(), CliError> {
-        let mut config = self.config()?;
-        config.profiles.set_settings(profile, settings)?;
-        self.save_config(&config)
+        config.profiles.settings(profile.name())
     }
 
     /// The API client for this run, waiting at most `max_wait` for a window.
@@ -199,7 +218,7 @@ impl Ctx {
     pub fn grant(
         &self,
         config: &Config,
-        profile: &ProfileName,
+        profile: &StoredProfile,
         who: &PatientArgs,
     ) -> Result<(Grant, Credential), CliError> {
         if let Some(org) = who.org.as_deref() {
@@ -211,10 +230,10 @@ impl Ctx {
         }
         let settings = self.settings(config, profile)?;
         let grant = settings
-            .pick(who.patient.as_deref(), profile.as_str())?
+            .pick(who.patient.as_deref(), profile.name().as_str())?
             .clone();
-        let entry = grant.entry(profile.as_str());
-        let cred = credential::read(&self.vault, &entry)?.ok_or_else(|| {
+        let cred = self.keys.get(profile, &grant.entry())?.ok_or_else(|| {
+            let profile = profile.name();
             CliError::Auth(format!(
                 "profile {profile} lists the patient but holds no key for them"
             ))

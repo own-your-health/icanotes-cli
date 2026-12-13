@@ -1,5 +1,43 @@
 # Changelog
 
+## v0.2.0 (2026-12-12)
+
+- **Breaking: every command that uses a sign-in names its profile with
+  `--profile`.** `ICANOTES_PROFILE` is no longer read. Without the flag it is exit 2,
+  listing the configured profiles, before the keychain is read or a request
+  made.
+- **Breaking: `profiles add` and `profiles remove` print `profile-change/v1`**
+  (`action`, `name`), not `profile-add/v1` and `profile-remove/v1`. Adding a
+  configured profile is exit 2 (was 0 with `added: false`).
+- **Breaking: a keychain that is out of reach is exit 5 (was 1)**,
+  `error.reason` `keychain_unreachable`: the process outlived its login session,
+  or runs with another HOME. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+- `profiles rename <FROM> <TO>`: the profile keeps its API keys. `profiles
+  leftovers` lists what is kept that no profile in the config has; `--remove
+  <STORAGE_NAME>` deletes one after asking. A profile added from now on keeps
+  what it has under a storage name of its own, so one removed and added again
+  starts with none.
+- `auth login` and `auth set-credential` ask the keychain before the window
+  opens or the secret is read. `auth status` returns a keychain error: until now
+  it printed `"authenticated": false` and exit 0.
+- `auth logout` and `profiles remove` need no vault key. `profiles remove` also
+  removes a key that no patient of the profile names, which v0.1.3 could leave,
+  when the vault can be read without a dialog, and says so when it cannot. `auth reset` (new)
+  removes every stored key, of every `--config`, and the vault's own key, for
+  when that one is lost.
+- A key generated for a profile that was removed meanwhile is not stored. When a
+  key cannot be stored, the profile lists what it listed before.
+- A key that a newer icanotes stored says so, also in another shape. It was called
+  damaged, with the advice to remove it. The advice for a damaged key names its
+  patient, and no longer removes the profile's other keys.
+- With `ICANOTES_KEYCHAIN_SERVICE` set, the kept browser profiles are left
+  alone, and the vault is `vault/<service>/` beside the config.
+- Two icanotes commands that change the config at once both land.
+- cli-common v0.56.0 and medical-common v0.6.17. Building needs Rust 1.89.
+
+Upgrading and going back: README, "Upgrading".
+
 ## v0.1.3 (2026-11-22)
 
 - The repository moved to own-your-health/icanotes-cli. `self-update`,

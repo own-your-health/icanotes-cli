@@ -59,6 +59,7 @@ SMOKE := ICANOTES_KEYCHAIN_SERVICE=piekstra.icanotes.hermetic-tests \
 	XDG_CONFIG_HOME=$(SMOKE_DIR)/config HOME=$(SMOKE_DIR) \
 	./target/release/$(BIN)
 smoke: release
+	@rm -rf $(SMOKE_DIR)
 	@$(SMOKE) --version >/dev/null
 	@$(SMOKE) info --json >/dev/null
 	@$(SMOKE) completions bash >/dev/null
@@ -68,10 +69,9 @@ smoke: release
 	@$(SMOKE) auth status --profile smoke --json >/dev/null
 	@$(SMOKE) patients list --profile smoke --json >/dev/null
 	@$(SMOKE) records export --profile smoke --ndjson >/dev/null 2>&1; test $$? -eq 3 || { echo "an export with no key was not exit 3"; exit 1; }
-	@$(SMOKE) profiles remove smoke --force >/dev/null
 	@for c in "orgs list" "orgs search" "profiles list" "profiles add" \
-		"profiles remove" "auth login" "auth set-credential" "auth status" \
-		"auth logout" "patients list" "records export" "documents list" \
+		"profiles rename" "profiles remove" "profiles leftovers" "auth login" \
+		"auth set-credential" "auth status" "auth logout" "auth reset" "patients list" "records export" "documents list" \
 		"documents download" "api" "config set" "config show"; do \
 		$(SMOKE) $$c --help >/dev/null || exit 1; done
 	@echo "smoke ok"

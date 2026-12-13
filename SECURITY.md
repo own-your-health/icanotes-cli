@@ -17,7 +17,8 @@ here.
 
 - The patient's API key and secret live only in icanotes' vault: files
   encrypted with a key that is one item in the OS credential store under the
-  service `piekstra.icanotes`. They are never printed, logged, written to a
+  service `piekstra.icanotes`. Each is one file, the entry
+  `<storage name>/icanotes/<patient id>`. They are never printed, logged, written to a
   file unencrypted, or taken from the command line.
 - ICANotes takes the key and secret as query parameters, so icanotes never
   logs a request URL, strips URLs from transport errors, and redacts both
@@ -26,7 +27,13 @@ here.
   it, or `http` to this machine for a test server. No redirect is followed.
 - icanotes' own files (the config with each profile's patient ids, the vault,
   `rate.json`, downloaded documents) are owner-only and written whole.
+- `auth login --browser` keeps a Chrome profile per icanotes profile,
+  `~/Library/Application Support/piekstra.icanotes/browser-profile-<storage name>`
+  on macOS, with the portal's cookies, until `profiles remove`.
+- A keychain dialog that is denied stops `auth login` and `auth
+  set-credential` before a window opens or the secret is read. It never reads
+  as signed out. While the dialog is open, the command waits.
 - icanotes reads; it never writes to ICANotes.
 - The test suite and `make verify` never read the real Keychain
-  (`ICANOTES_KEYCHAIN_SERVICE` points them at an empty service, and the vault
-  at a directory beside their scratch config).
+  (`ICANOTES_KEYCHAIN_SERVICE` points them at an empty service, the vault
+  at a directory beside their scratch config, and no kept Chrome profile).
