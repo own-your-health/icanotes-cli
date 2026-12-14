@@ -458,3 +458,14 @@ fn no_color_is_accepted() {
         .assert()
         .success();
 }
+
+/// `auth key` refuses a profile: it reads the one key every profile shares.
+#[test]
+fn auth_key_takes_no_profile() {
+    let home = tmp();
+    let out = icanotes(&home)
+        .args(["auth", "key", "--profile", "adult1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

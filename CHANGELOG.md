@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.3.0
+
+On cli-common v0.57.0 and medical-common v0.6.21 (from v0.56.0 and v0.6.17).
+README's "To v0.3.0" has the details.
+
+- **`auth reset` is cli-common's**: `auth-reset/v1` counts what went as
+  `entries_removed`; `keys_removed`, the same count, is deprecated and goes at the
+  next minor version.
+- **A command that nobody watches no longer waits for ever for the keychain**:
+  without a terminal it ends after 60 seconds with exit 3 (`key_not_read`);
+  `ICANOTES_KEYCHAIN_WAIT` sets another wait.
+- **A missing, unknown or malformed `--profile` has a reason in the JSON error.**
+- **Going back**: `config.json.before-storage-names` keeps the config as it was.
+- New: `auth key`; an export that fails before its stream begins ends stderr with
+  its error document.
+
 ## v0.2.0 (2026-12-12)
 
 - **Breaking: every command that uses a sign-in names its profile with

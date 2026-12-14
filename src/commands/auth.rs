@@ -8,7 +8,6 @@ use pk_cli_auth::profile::{browser_signin, store_signin};
 use pk_cli_auth::vault::{Held, KEY_UNUSABLE};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_browser::Confirm;
-use pk_cli_config::profile::leftovers::{Leftovers, LeftoversArgs};
 use pk_cli_config::profile::StoredProfile;
 use pk_cli_core::{output, CliError, Reason};
 use serde_json::{json, Value};
@@ -19,14 +18,28 @@ use crate::config::{Grant, ProfileSettings, ORG_ID, PORTAL_HOST};
 use crate::credential::{lost_key, KeyPair};
 use crate::login::{Verdict, Verdicts, WindowRequest};
 
-pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<(), CliError> {
-    match cmd {
+/// The command; `Ok` with the exit code to end with: a report's own (`auth
+/// key`), else 0.
+pub fn run(ctx: &Ctx, cmd: &AuthCmd) -> Result<i32, CliError> {
+    let done = match cmd {
+        AuthCmd::Key(args) => return key(ctx, args),
         AuthCmd::Login(args) => login(ctx, args),
         AuthCmd::SetCredential(args) => set_credential(ctx, args),
         AuthCmd::Status(args) => status(ctx, args),
         AuthCmd::Logout(args) => logout(ctx, args),
         AuthCmd::Reset { force } => reset(ctx, *force),
-    }
+    };
+    done.map(|()| 0)
+}
+
+/// `auth key`: the vault's key read past every cache; a lost key names `auth
+/// reset`, as every other read does. Its report is printed here and its exit
+/// code returned.
+fn key(ctx: &Ctx, args: &pk_cli_auth::key::KeyArgs) -> Result<i32, CliError> {
+    let check = ctx.keys.vault.check_key(args)?;
+    Ok(check
+        .map_failure(crate::credential::lost_key)
+        .emit(ctx.json()))
 }
 
 /// A household label: 1 to 32 of `a-z 0-9 - _`, as profile names are.
@@ -444,53 +457,18 @@ fn logout(ctx: &Ctx, args: &LogoutArgs) -> Result<(), CliError> {
     Ok(())
 }
 
-/// What `auth reset` asks. One vault serves every `--config`, so it names
-/// how many keys no profile of this one has, when the vault can be
-/// listed without a keychain dialog; its key is often why one resets it.
-pub fn reset_question(ctx: &Ctx) -> String {
-    let quietly = LeftoversArgs {
-        no_dialog: true,
-        ..Default::default()
-    };
-    let others = ctx.configured().and_then(|profiles| {
-        let mut found = Leftovers::new(BIN, &profiles)?;
-        ctx.keys.leftovers(&quietly, &mut found)?;
-        Ok(found
-            .list()
-            .leftovers
-            .iter()
-            .map(|l| l.entries)
-            .sum::<usize>())
-    });
-    let others = match others {
-        Ok(0) | Err(_) => String::new(),
-        Ok(1) => ", 1 of them of no profile in this config".into(),
-        Ok(n) => format!(", {n} of them of no profile in this config"),
-    };
-    format!(
-        "Remove every API key in {BIN}'s vault{others}, and the vault's key? Every --config shares the \
-         vault. The keys stay valid at ICANotes, which shows each one only once: you will have to store \
-         each key again yourself (`{BIN} auth login` or `{BIN} auth set-credential`)"
-    )
-}
-
-/// `auth reset`: every API key in the vault and the vault's key, whichever
-/// `--config` they are of. For a vault key that is lost, when no stored key
-/// reads; the profiles, the patients they list and the browser profiles stay.
-/// It asks on a terminal and needs `--force` otherwise (exit 6), decided before
-/// the vault is opened.
+/// `auth reset`: cli-common's (`pk_cli_auth::reset::Reset`). Every API key in
+/// the vault and the vault's key, whichever `--config` they are of; the
+/// profiles, the patients they list and the browser profiles stay. It asks on a
+/// terminal and needs `--force` otherwise (exit 6), before the vault is opened.
+/// `keys_removed` is v0.2's name for the count, kept for this version and
+/// deprecated: it goes at the next minor.
 fn reset(ctx: &Ctx, force: bool) -> Result<(), CliError> {
-    let what = "remove every --config's API keys and the vault's key";
-    pk_cli_core::confirm::require_confirmable(force, ctx.common.interactive(), what)?;
-    if !force {
-        pk_cli_core::confirm::confirm(force, &reset_question(ctx))?;
-    }
-    let removed = ctx.keys.clear()?;
-    let v = json!({ "keys_removed": removed });
-    output::emit(ctx.json(), "auth-reset", v, |_| {
-        println!("Removed {removed} stored key(s) and the vault's key. They stay valid at ICANotes until deleted on the portal's FHIR API Access page.");
-    });
-    Ok(())
+    let load = || ctx.configured();
+    pk_cli_auth::reset::Reset::new(BIN, "ICANotes", &ctx.keys.vault, &ctx.keys.lock)
+        .profiles(&load)
+        .count_as("keys_removed")
+        .run(&pk_cli_auth::reset::ResetArgs { force }, &ctx.common)
 }
 
 #[cfg(test)]
