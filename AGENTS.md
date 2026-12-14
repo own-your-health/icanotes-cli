@@ -47,11 +47,11 @@ These are behavioral-health records: the most sensitive a household has.
 ## Credentials
 
 - Profiles: one per patient-portal account, in the config only. Every
-  command that uses a key (`auth`, `patients`, `records`, `documents`, `api`)
-  needs `--profile <NAME>` (cli-common DESIGN.md §2.5, medical-common
+  command that uses a key (`auth` but `auth key` and `auth reset`, `patients`,
+  `records`, `documents`, `api`) needs `--profile <NAME>` (cli-common DESIGN.md §2.5, medical-common
   DESIGN.md §1.1); there is no default, and a lone profile is never picked
-  (exit 2, listing them). `auth reset` and every other command refuse
-  `--profile`. What is kept for a profile is under its storage name
+  (exit 2, listing them). `auth key`, `auth reset` and every other command
+  refuse `--profile`: the vault's key and the reset are every profile's. What is kept for a profile is under its storage name
   (`StoredProfile::storage`), never its name.
 - A grant goes into the config before its key goes into the vault, so a
   removal finds every entry by name and needs no vault key.
@@ -91,7 +91,10 @@ These are behavioral-health records: the most sensitive a household has.
 ## Conventions
 
 - `--json` on every command, one schema-tagged document on stdout, except
-  `records export --ndjson`, whose stream is the output.
+  `records export --ndjson`, whose stream is the output. A failure before its
+  header prints the error line, then its `--json` error document as stderr's
+  last line (`pk_med_records::fail_before_header` in `main`), with stdout
+  empty, so medrec reads its reason. `--ndjson --json` is refused (exit 2).
 - Arguments are checked before the Keychain, and the Keychain before a secret
   is read or a window opens: what could not be stored is not asked for.
 - Read-only: icanotes never writes to ICANotes; `api` takes GET only.

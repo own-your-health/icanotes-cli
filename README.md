@@ -120,7 +120,8 @@ window.
 | `auth set-credential` | store a `<key>:<secret>` from stdin, `--from-env` or a prompt |
 | `auth status [--check]` | what is stored, and with `--check` whether ICANotes accepts it (`auth-status/v1`) |
 | `auth logout` | forget the profile's stored keys |
-| `auth reset` | forget every stored key, of every `--config`, and the vault's own key (`auth-reset/v1`) |
+| `auth reset` | forget every stored key, of every `--config`, and the vault's own key (`auth-reset/v1`, cli-common's: `entries_removed`, and `keys_removed`, the same count, deprecated: it goes at the next minor version) |
+| `auth key` | read the vault's key past every cache and say whether macOS asked (auth-key/v1); no profile. Run it once at the screen after an install or an update and choose "Always Allow"; `--no-dialog` then checks, exit 0 when the next read raises no dialog, exit 3 when it would |
 | `patients list` | the patients a profile holds keys for (`patient-list/v1`) |
 | `records export` | everything, as `records-stream/v1` (`--ndjson` to stdout) |
 | `documents list\|download` | the C-CDA documents (`documents/v1`) |
@@ -135,9 +136,20 @@ keychain and the lock give:
 
 | Exit code | When |
 | --- | --- |
-| 1 | From the keychain: the vault's key is lost (`icanotes auth reset`), what is stored for a patient does not read (`icanotes auth logout --profile <NAME> --patient <ID>`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
-| 3 | ICANotes refused the API key, or none is stored. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 1 | From the keychain: the vault's key is lost (`icanotes auth reset`), what is stored for a patient does not read (`icanotes auth logout --profile <NAME> --patient <ID>`), or the key was not given at a terminal: its dialog was denied there, or the keychain is locked; nothing is lost, so run the command again and allow it. While the dialog is open the command waits |
+| 3 | ICANotes refused the API key, or none is stored. Also the vault's key not given with nobody to answer: a read without a terminal that waited 60 seconds for its dialog (`ICANOTES_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `icanotes auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key |
 | 5 | ICANotes did not answer or refused for now; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another icanotes held the lock on the stored keys for too long. After that last one `auth logout` has deleted the keys: run it again to finish |
+
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A script
+that must tell "allow the keychain's dialog" from "sign in again" reads
+`error.reason`.
+
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document as the last line of stderr, so medrec
+reads why; stdout stays empty. `--ndjson` with `--json` is refused (exit 2),
+with its document on stdout as `--json` asks, since no stream begins.
 
 ## Where a profile's data is
 
@@ -159,6 +171,28 @@ bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
 --provider-profile <NEW NAME>`.
 
 ## Upgrading
+
+### To v0.3.0
+
+On cli-common v0.57.0 and medical-common v0.6.21. Nothing to do for stored
+keys. Scripts change where they relied on one of these:
+
+- `auth reset` is cli-common's: `auth-reset/v1` counts what went as
+  `entries_removed`. `keys_removed`, the same count, is still there and
+  deprecated: it goes at the next minor version; read `entries_removed`. It also
+  gives `ended_at_provider: false` and, where the names read without a dialog,
+  `entries_of_no_profile`.
+- A command that nobody watches no longer waits for ever for the keychain:
+  without a terminal it ends after 60 seconds with exit 3 (`key_not_read`).
+- A missing, unknown or malformed `--profile` has a reason in the JSON error:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2, as before.
+- New: `auth key`, and the error document at the end of stderr of an export
+  that failed before its stream began.
+
+Going back: the first `profiles add` or `rename` of this release keeps the
+config as it was, in `config.json.before-storage-names`. To return to v0.2.0,
+install it and put that file in the place of `config.json`. Profiles added
+since are not in it.
 
 ### To v0.2.0
 

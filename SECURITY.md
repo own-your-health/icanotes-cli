@@ -27,12 +27,16 @@ here.
   it, or `http` to this machine for a test server. No redirect is followed.
 - icanotes' own files (the config with each profile's patient ids, the vault,
   `rate.json`, downloaded documents) are owner-only and written whole.
+  The first storage name written to the config leaves a copy of it as it was,
+  `config.json.before-storage-names` (owner-only too), for going back to a
+  release before.
 - `auth login --browser` keeps a Chrome profile per icanotes profile,
   `~/Library/Application Support/piekstra.icanotes/browser-profile-<storage name>`
   on macOS, with the portal's cookies, until `profiles remove`.
 - A keychain dialog that is denied stops `auth login` and `auth
   set-credential` before a window opens or the secret is read. It never reads
-  as signed out. While the dialog is open, the command waits.
+  as signed out. While the dialog is open, the command waits at a terminal;
+  without one it waits 60 seconds and ends with exit 3 (`key_not_read`).
 - icanotes reads; it never writes to ICANotes.
 - The test suite and `make verify` never read the real Keychain
   (`ICANOTES_KEYCHAIN_SERVICE` points them at an empty service, the vault

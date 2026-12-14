@@ -78,6 +78,7 @@ fn set_credential(ctx: &Ctx, var: &str) -> Result<(), CliError> {
             patient_id: None,
         }),
     )
+    .map(drop)
 }
 
 fn logout(ctx: &Ctx, forget: bool) -> Result<(), CliError> {
@@ -88,6 +89,7 @@ fn logout(ctx: &Ctx, forget: bool) -> Result<(), CliError> {
             forget,
         }),
     )
+    .map(drop)
 }
 
 fn remove(ctx: &Ctx, name: &str) -> Result<(), CliError> {
@@ -160,6 +162,7 @@ fn login(ctx: &Ctx, label: Option<&str>) -> Result<(), CliError> {
             timeout: 1,
         }),
     )
+    .map(drop)
 }
 
 /// Run the export the way `records export --ndjson` does, into memory.
@@ -1090,9 +1093,6 @@ fn a_lost_vault_key_is_named_and_reset() {
     let dir = tmp();
     let keys = Arc::new(MemoryKeys::new());
     let mut ctx = upgraded(&dir, &mock, &keys);
-    let asked = commands::auth::reset_question(&ctx);
-    assert!(!asked.contains("of them"), "{asked}");
-    assert!(asked.contains("store each key again yourself"), "{asked}");
     keys.forget();
     let fresh = || Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
     ctx.keys = fresh();
@@ -1379,8 +1379,6 @@ fn a_removed_profile_leaves_no_key_behind() {
         assert_eq!(files(&dir).len(), if dialog { 2 } else { 1 });
         if dialog {
             keys.reconnect();
-            let asked = commands::auth::reset_question(&ctx);
-            assert!(asked.contains("1 of them of no profile"), "{asked}");
             let left = pk_cli_config::profile::leftovers::Leftover {
                 storage_name: StorageName::parse("adult1").unwrap(),
                 entries: 1,
@@ -1424,4 +1422,29 @@ fn a_profile_with_settings_that_do_not_read_is_removed_whole_or_not_at_all() {
     remove(&ctx, "adult1").unwrap();
     assert_eq!(files(&dir).len(), 1);
     assert!(ctx.configured().unwrap().stored(&adult1()).is_err());
+}
+
+/// `auth reset` is cli-common's: every key of every config goes, and the
+/// vault's key; the profiles stay. (Its `auth-reset/v1`, with `keys_removed`
+/// beside `entries_removed`, is cli-common's `Reset` with `count_as`.)
+#[test]
+fn a_reset_takes_every_key_and_leaves_the_profiles() {
+    let mock = Mock::start();
+    let dir = tmp();
+    let keys = Arc::new(MemoryKeys::new());
+    let ctx = upgraded(&dir, &mock, &keys);
+    ctx.keys
+        .vault
+        .put("adult9/icanotes/100009", &Secret::new("{}"))
+        .unwrap();
+    let profiles = ctx.configured().unwrap();
+    assert!(!ctx.keys.vault.names().unwrap().is_empty());
+    let code = commands::auth::run(&ctx, &AuthCmd::Reset { force: true }).unwrap();
+    assert_eq!(code, 0);
+    let fresh = Keys::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+    assert!(fresh.vault.names().unwrap().is_empty());
+    assert_eq!(
+        ctx.configured().unwrap().names().count(),
+        profiles.names().count()
+    );
 }
