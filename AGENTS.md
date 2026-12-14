@@ -91,7 +91,10 @@ These are behavioral-health records: the most sensitive a household has.
 ## Conventions
 
 - `--json` on every command, one schema-tagged document on stdout, except
-  `records export --ndjson`, whose stream is the output.
+  `records export --ndjson`, whose stream is the output. A failure before its
+  header prints the error line, then its `--json` error document as stderr's
+  last line (`pk_med_records::fail_before_header` in `main`), with stdout
+  empty, so medrec reads its reason. `--ndjson --json` is refused (exit 2).
 - Arguments are checked before the Keychain, and the Keychain before a secret
   is read or a window opens: what could not be stored is not asked for.
 - Read-only: icanotes never writes to ICANotes; `api` takes GET only.
