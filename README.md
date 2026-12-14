@@ -146,9 +146,10 @@ code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
 that must tell "allow the keychain's dialog" from "sign in again" reads
 `error.reason`.
 
-`records export --ndjson` that fails before its stream begins, without
-`--json`, prints the error line, then its `--json` error document as the last
-line of stderr, so medrec reads why; stdout stays empty.
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document as the last line of stderr, so medrec
+reads why; stdout stays empty. `--ndjson` with `--json` is refused (exit 2),
+with its document on stdout as `--json` asks, since no stream begins.
 
 ## Where a profile's data is
 

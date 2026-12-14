@@ -47,11 +47,11 @@ These are behavioral-health records: the most sensitive a household has.
 ## Credentials
 
 - Profiles: one per patient-portal account, in the config only. Every
-  command that uses a key (`auth`, `patients`, `records`, `documents`, `api`)
-  needs `--profile <NAME>` (cli-common DESIGN.md §2.5, medical-common
+  command that uses a key (`auth` but `auth key` and `auth reset`, `patients`,
+  `records`, `documents`, `api`) needs `--profile <NAME>` (cli-common DESIGN.md §2.5, medical-common
   DESIGN.md §1.1); there is no default, and a lone profile is never picked
-  (exit 2, listing them). `auth reset` and every other command refuse
-  `--profile`. What is kept for a profile is under its storage name
+  (exit 2, listing them). `auth key`, `auth reset` and every other command
+  refuse `--profile`: the vault's key and the reset are every profile's. What is kept for a profile is under its storage name
   (`StoredProfile::storage`), never its name.
 - A grant goes into the config before its key goes into the vault, so a
   removal finds every entry by name and needs no vault key.
