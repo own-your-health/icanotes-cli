@@ -121,7 +121,7 @@ window.
 | `auth status [--check]` | what is stored, and with `--check` whether ICANotes accepts it (`auth-status/v1`) |
 | `auth logout` | forget the profile's stored keys |
 | `auth reset` | forget every stored key, of every `--config`, and the vault's own key (`auth-reset/v1`, cli-common's: `entries_removed`, and `keys_removed`, the same count, deprecated: it goes at the next minor version) |
-| `auth key` | read the vault's key past every cache and say whether macOS asked (auth-key/v1); no profile. Run it once at the screen after an install or an update and choose "Always Allow"; `--no-dialog` then checks, exit 0 when the next read raises no dialog, exit 3 when it would |
+| `auth key` | read the vault's key past every cache and say whether macOS asked (auth-key/v1); no profile. Run it once after an install or an update and choose "Always Allow"; `--no-dialog` then checks, exit 0 when the next read raises no dialog, exit 3 when it would |
 | `patients list` | the patients a profile holds keys for (`patient-list/v1`) |
 | `records export` | everything, as `records-stream/v1` (`--ndjson` to stdout) |
 | `documents list\|download` | the C-CDA documents (`documents/v1`) |
@@ -137,7 +137,7 @@ keychain and the lock give:
 | Exit code | When |
 | --- | --- |
 | 1 | From the keychain: the vault's key is lost (`icanotes auth reset`), what is stored for a patient does not read (`icanotes auth logout --profile <NAME> --patient <ID>`), or the key was not given at a terminal: its dialog was denied there, or the keychain is locked; nothing is lost, so run the command again and allow it. While the dialog is open the command waits |
-| 3 | ICANotes refused the API key, or none is stored. Also the vault's key not given with nobody to answer: a read without a terminal that waited 60 seconds for its dialog (`ICANOTES_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `icanotes auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key |
+| 3 | ICANotes refused the API key, or none is stored. Also the vault's key not given because its dialog went unanswered: a read without a terminal that waited 60 seconds for its dialog (`ICANOTES_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `icanotes auth key` once), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key |
 | 5 | ICANotes did not answer or refused for now; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another icanotes held the lock on the stored keys for too long. After that last one `auth logout` has deleted the keys: run it again to finish |
 
 A key that was not given has `error.reason` `key_not_read`, whatever the exit

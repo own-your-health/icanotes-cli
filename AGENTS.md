@@ -61,8 +61,8 @@ These are behavioral-health records: the most sensitive a household has.
   refuses `userKey`/`userSecret` in its path and redacts its output.
 - Every key is in icanotes' vault (cli-common `pk_cli_auth::vault`): files
   under `~/.config/icanotes/vault/`, encrypted with one Keychain item in
-  service `piekstra.icanotes`. A newly built binary asks macOS once. Install
-  and upgrade only when the owner is present.
+  service `piekstra.icanotes`. A newly built binary asks macOS once. After an install
+  or upgrade, run `icanotes auth key` once and answer its dialog with Always Allow.
 - `auth login --browser` opens Chrome in the profile's own browser profile
   (`browser-profile-<storage name>`) through `pk_cli_browser::capture`. icanotes
   never touches the sign-in form. A session working for the owner may fill
